@@ -13,7 +13,7 @@ Staff records have no profile linkage to a learner or mentor. Each protected Edg
 
 ## Supabase setup (manual; not run by this project)
 
-1. Review and run `supabase/migrations/20261203090000_meridian_staff_portal.sql` **after** the existing Meridian migrations have created `reports`, `tutor_verification_requests`, `tutor_verification_documents`, `mentor_achievements`, `meridian_user_restrictions`, and `meridian_account_safety`. It adds staff-only tables/columns and does not grant browser roles direct access to them.
+1. Review and run `supabase/migrations/20261202130000_meridian_staff_portal.sql` **after** the existing Meridian migrations have created `reports`, `tutor_verification_requests`, `tutor_verification_documents`, `mentor_achievements`, `meridian_user_restrictions`, and `meridian_account_safety`. It adds staff-only tables/columns and does not grant browser roles direct access to them.
 2. In Supabase Auth, enable **Passkeys**. Passkeys are experimental in Supabase Auth, and this app opts in to that API. Set its WebAuthn relying-party ID to `connect-peer.github.io` and allowed origin to `https://connect-peer.github.io`. A GitHub Pages project URL includes a path, but WebAuthn origin and relying-party ID do not.
 3. Set these Edge Function secrets in the **same Supabase project**:
    - `MERIDIAN_STAFF_ALLOWED_ORIGIN=https://connect-peer.github.io`
