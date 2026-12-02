@@ -1,0 +1,4 @@
+[functions.meridian-staff]
+# The function has a few pre-auth actions (one-time bootstrap/invitation setup).
+# It verifies every staff JWT itself with Supabase Auth before protected actions.
+verify_jwt = false
