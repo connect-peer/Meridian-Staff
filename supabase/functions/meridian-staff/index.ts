@@ -273,6 +273,10 @@ Deno.serve(async req => {
 
     if (action === "admin-staff") {
       const a=await actor(req,["admin"]);
+      const routineAuditActions=["staff_signed_in","safety_queues_viewed","finance_ledger_viewed","metrics_viewed","staff_roster_viewed"];
+      const auditCutoff=new Date(Date.now()-90*24*60*60*1000).toISOString();
+      const prunedAudit=await admin.from("meridian_portal_staff_audit_log").delete().in("action",routineAuditActions).lt("created_at",auditCutoff);
+      if(prunedAudit.error)throw prunedAudit.error;
       await audit(a,"staff_roster_viewed","staff_roster");
       const [accounts,roles,activity] = await Promise.all([admin.from("meridian_portal_staff_accounts").select("user_id,username,display_name,recovery_email,status,created_at,activated_at").order("created_at"),admin.from("meridian_portal_staff_roles").select("user_id,role,granted_at"),admin.from("meridian_portal_staff_audit_log").select("actor_username,action,target_type,target_id,details,created_at").order("created_at",{ascending:false}).limit(100)]);
       if(accounts.error||roles.error||activity.error) throw accounts.error||roles.error||activity.error;
