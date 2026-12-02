@@ -1,6 +1,8 @@
 (() => {
   const cfg = window.MERIDIAN_STAFF_CONFIG;
-  const supabase = window.supabase.createClient(cfg.supabaseUrl, cfg.publishableKey, { auth: { experimental: { passkey: true } } });
+  // Staff access must begin with a passkey ceremony on every fresh page load.
+  // Keep Supabase sessions in memory only; never restore one from browser storage.
+  const supabase = window.supabase.createClient(cfg.supabaseUrl, cfg.publishableKey, { auth: { experimental: { passkey: true }, persistSession: false } });
   const $ = (s) => document.querySelector(s), esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
   let current = null, setupChallenge = null;
   async function api(action, payload = {}) { const { data, error } = await supabase.functions.invoke(cfg.functionName, { body: { action, ...payload } }); if (error) { let message = error.message; try { message = (await error.context.json()).error || message; } catch {} throw new Error(message); } if (data?.error) throw new Error(data.error); return data || {}; }
@@ -13,10 +15,6 @@
     $("#nav").innerHTML = entries.map(([r,label],i) => `<button data-area="${r}" aria-current="${i===0}">${label}</button>`).join("");
     $("#nav").querySelectorAll("button").forEach(btn => btn.addEventListener("click", () => { $("#nav").querySelectorAll("button").forEach(x => x.setAttribute("aria-current", String(x===btn))); loadArea(btn.dataset.area); }));
     if (entries.length) loadArea(entries[0][0]);
-  }
-  async function refreshSession() {
-    const { data } = await supabase.auth.getSession(); if (!data.session) return;
-    try { const p = await api("me"); if (p.setupPending) { $("#login-message").textContent = "Register a passkey to finish setup."; $("#register-passkey").hidden = false; } else showWorkspace(p); } catch { await supabase.auth.signOut(); }
   }
   $("#passkey-login").addEventListener("click", busy($("#passkey-login"), async () => {
     if (!window.PublicKeyCredential) throw new Error("This browser does not support passkeys. Try an updated browser on HTTPS.");
@@ -116,5 +114,4 @@
     root.querySelectorAll("[data-status-user]").forEach(b=>b.onclick=async()=>{if(!confirm(`${b.dataset.status} this staff account?`))return;b.disabled=true;try{await api("admin-set-staff-status",{userId:b.dataset.statusUser,status:b.dataset.status});await adminView(root);}catch(e){alert(e.message);b.disabled=false;}});
     root.querySelectorAll("[data-recover-user]").forEach(b=>b.onclick=async()=>{if(!confirm("Suspend this staff account and email a one-time passkey recovery code to its saved recovery address?"))return;b.disabled=true;try{const r=await api("admin-start-recovery",{userId:b.dataset.recoverUser});alert(r.message);await adminView(root);}catch(e){alert(e.message);b.disabled=false;}});
   }
-  refreshSession();
 })();
