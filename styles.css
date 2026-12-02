@@ -93,3 +93,10 @@
 .activity-more>summary{cursor:pointer;color:#c5c2b9}
 .activity-more>small{display:block;margin-top:4px;overflow-wrap:anywhere}
 @media(max-width:560px){.activity-log-summary{padding:16px}.activity-log-hint{display:none}.activity-log-content{padding:0 12px 14px}.activity-day>summary{padding:12px}.activity-day-entries{padding:0 12px 6px}.activity-entry{flex-direction:column;gap:6px}.activity-entry time{order:-1;font-size:11px}}
+
+/* Keep role access labels inside the workspace navigation */
+.nav{align-items:center}
+.nav-role-cluster{margin-left:auto;display:flex;align-items:center;justify-content:flex-end;gap:7px;padding-left:16px;border-left:1px solid var(--line)}
+.nav-role-label{margin-right:3px;color:var(--muted);font-size:10px;font-weight:700;letter-spacing:.12em}
+.nav-role-cluster .badge{padding:6px 9px}
+@media(max-width:720px){.nav-role-cluster{flex-basis:100%;margin-left:0;justify-content:flex-start;padding:10px 0 0;border-left:0;border-top:1px solid var(--line)}}

@@ -10,9 +10,9 @@
   function busy(button, run) { return async event => { event?.preventDefault?.(); button.disabled = true; try { await run(event); } catch (e) { message("#login-message", e.message || "Something went wrong.", true); } finally { button.disabled = false; } }; }
   function showWorkspace(profile) {
     current = profile; $("#login-panel").hidden = true; $("#workspace").hidden = false; $("#account").hidden = false; $("#staff-name").textContent = profile.displayName;
-    $("#role-badges").innerHTML = profile.roles.map(r => `<span class="badge">${esc(r)}</span>`).join("");
     const entries = [["safety","Safety"],["finance","Finance"],["metrics","Metrics"],["admin","Admin"]].filter(([r]) => profile.roles.includes(r));
-    $("#nav").innerHTML = entries.map(([r,label],i) => `<button data-area="${r}" aria-current="${i===0}">${label}</button>`).join("");
+    const accessBadges=`<div class="nav-role-cluster" aria-label="Your staff roles"><span class="nav-role-label">ACCESS</span>${profile.roles.map(r=>`<span class="badge">${esc(r)}</span>`).join("")}</div>`;
+    $("#nav").innerHTML = entries.map(([r,label],i) => `<button data-area="${r}" aria-current="${i===0}">${label}</button>`).join("")+accessBadges;
     $("#nav").querySelectorAll("button").forEach(btn => btn.addEventListener("click", () => { $("#nav").querySelectorAll("button").forEach(x => x.setAttribute("aria-current", String(x===btn))); loadArea(btn.dataset.area); }));
     if (entries.length) loadArea(entries[0][0]);
   }
