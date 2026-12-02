@@ -100,3 +100,17 @@
 .nav-role-label{margin-right:3px;color:var(--muted);font-size:10px;font-weight:700;letter-spacing:.12em}
 .nav-role-cluster .badge{padding:6px 9px}
 @media(max-width:720px){.nav-role-cluster{flex-basis:100%;margin-left:0;justify-content:flex-start;padding:10px 0 0;border-left:0;border-top:1px solid var(--line)}}
+
+/* Meridian-styled replacement for browser confirm/prompt boxes */
+.staff-action-dialog{width:min(520px,calc(100% - 28px));max-width:520px;margin:auto;padding:0;border:1px solid #786f37;background:linear-gradient(145deg,#1a1a18,#111112 72%);color:var(--ink);box-shadow:0 28px 90px #000b}
+.staff-action-dialog::backdrop{background:#050506c9;backdrop-filter:blur(4px)}
+.staff-action-dialog form{display:grid;gap:14px;margin:0;padding:clamp(20px,4vw,30px)}
+.staff-action-kicker{color:var(--gold);font-size:10px;font-weight:700;letter-spacing:.16em}
+.staff-action-dialog h2{margin:0;font:600 24px 'Space Grotesk',sans-serif}
+.staff-action-dialog p{margin:0;color:#c5c2b9;line-height:1.55}
+.staff-action-dialog label{margin-top:2px}
+.staff-action-dialog textarea{resize:vertical;min-height:90px}
+.staff-action-buttons{display:flex;justify-content:flex-end;gap:9px;margin-top:4px}
+.staff-action-buttons button{min-width:112px}
+.staff-notice{grid-column:1/-1;border:1px solid #51c59a66;background:#51c59a12;color:#bff2dc;padding:13px 16px;line-height:1.5}
+.staff-notice.is-error{border-color:#ff817d77;background:#ff817d12;color:#ffc5c2}

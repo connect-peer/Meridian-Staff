@@ -18,4 +18,13 @@
     </section>
     <section id="workspace" hidden><div class="welcome"><div><div class="eyebrow">MERIDIAN STAFF</div><h1 id="welcome-title">Workspace</h1><p id="welcome-subtitle">Choose an area.</p></div></div><nav id="nav" class="nav" aria-label="Staff areas"></nav><div id="view" class="view"></div></section>
   </main><footer>Private staff workspace · Sensitive actions are recorded</footer>
+  <dialog id="staffActionDialog" class="staff-action-dialog" aria-labelledby="staffActionTitle" aria-describedby="staffActionMessage">
+    <form id="staffActionForm">
+      <div class="staff-action-kicker">MERIDIAN STAFF · CONFIRM ACTION</div>
+      <h2 id="staffActionTitle">Confirm action</h2>
+      <p id="staffActionMessage"></p>
+      <label id="staffActionNoteWrap" hidden><span id="staffActionNoteLabel">Private reviewer note (optional)</span><textarea id="staffActionNote" maxlength="500" rows="3"></textarea></label>
+      <div class="staff-action-buttons"><button id="staffActionCancel" class="button quiet" type="button">Cancel</button><button id="staffActionConfirm" class="button primary" type="submit">Confirm</button></div>
+    </form>
+  </dialog>
 </body></html>

@@ -4,9 +4,29 @@
   // Keep Supabase sessions in memory only; never restore one from browser storage.
   const supabase = window.supabase.createClient(cfg.supabaseUrl, cfg.publishableKey, { auth: { experimental: { passkey: true }, persistSession: false } });
   const $ = (s) => document.querySelector(s), esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
-  let current = null, setupChallenge = null;
+  let current = null, setupChallenge = null, pendingActionResolve = null;
   async function api(action, payload = {}) { const { data, error } = await supabase.functions.invoke(cfg.functionName, { body: { action, ...payload } }); if (error) { let message = error.message; try { message = (await error.context.json()).error || message; } catch {} throw new Error(message); } if (data?.error) throw new Error(data.error); return data || {}; }
   function message(id, text, bad = false) { const el = $(id); el.textContent = text; el.classList.toggle("error", bad); }
+  function finishStaffAction(result) { if (!pendingActionResolve) return; const resolve = pendingActionResolve; pendingActionResolve = null; $("#staffActionDialog").close(); resolve(result); }
+  function askStaffAction(options) {
+    const dialog=$("#staffActionDialog"), noteWrap=$("#staffActionNoteWrap"), confirmButton=$("#staffActionConfirm");
+    $("#staffActionTitle").textContent=options.title||"Confirm action";
+    $("#staffActionMessage").textContent=options.message||"Continue with this action?";
+    $("#staffActionNoteLabel").textContent=options.noteLabel||"Private reviewer note (optional)";
+    $("#staffActionNote").value=options.noteValue||"";
+    noteWrap.hidden=!options.noteLabel;
+    confirmButton.textContent=options.confirmLabel||"Confirm";
+    confirmButton.className=options.danger?"button reject":"button primary";
+    return new Promise(resolve=>{pendingActionResolve=resolve;dialog.showModal();confirmButton.focus();});
+  }
+  function showStaffNotice(root,text,isError=false) {
+    root.querySelector(".staff-notice")?.remove();
+    const notice=document.createElement("div");notice.className=`staff-notice${isError?" is-error":""}`;notice.setAttribute("role",isError?"alert":"status");notice.textContent=text;root.prepend(notice);
+  }
+  $("#staffActionForm").addEventListener("submit",event=>{event.preventDefault();finishStaffAction({note:$("#staffActionNote").value.trim()});});
+  $("#staffActionCancel").addEventListener("click",()=>finishStaffAction(null));
+  $("#staffActionDialog").addEventListener("cancel",event=>{event.preventDefault();finishStaffAction(null);});
+  $("#staffActionDialog").addEventListener("click",event=>{if(event.target===$("#staffActionDialog"))finishStaffAction(null);});
   function busy(button, run) { return async event => { event?.preventDefault?.(); button.disabled = true; try { await run(event); } catch (e) { message("#login-message", e.message || "Something went wrong.", true); } finally { button.disabled = false; } }; }
   function showWorkspace(profile) {
     current = profile; $("#login-panel").hidden = true; $("#workspace").hidden = false; $("#account").hidden = false; $("#staff-name").textContent = profile.displayName;
@@ -89,10 +109,10 @@
     const queueStats=[ ["Mentor applications",d.applications.length], ["Mentor clearance",d.clearance.length], ["Open reports",d.reports.filter(x=>x.status!=="reviewed").length], ["Achievement reviews",d.achievements.length] ];
     root.insertAdjacentHTML("afterbegin",staffAreaHeader("TRUST & SAFETY / REVIEW DESK","Safety operations","Private review workspace. Guardian contact details remain hidden.","Safety reviewer access",queueStats.map(([label,count])=>[label,numberFormat.format(count),"awaiting review"])));
     root.querySelectorAll(".card").forEach(panel=>{const heading=panel.querySelector("h2");if(heading?.textContent==="Guardian consent status")panel.classList.add("guardian-status-card");if(heading)panel.dataset.queue=heading.textContent.toLowerCase().replace(/\s+/g,"-");});
-    root.querySelectorAll("[data-clear]").forEach(b=>b.onclick=async()=>{if(!confirm(`Record ${b.dataset.decision} for this mentor?`))return;const note=prompt("Optional private reviewer note:")||"";b.disabled=true;try{await api("review-clearance",{mentorId:b.dataset.clear,decision:b.dataset.decision,note});await loadArea("safety");}catch(e){alert(e.message);b.disabled=false;}});
-    root.querySelectorAll("[data-report]").forEach(b=>b.onclick=async()=>{const note=prompt(`Optional note for ${b.dataset.action}:`)||"";if(!confirm(`Record ${b.dataset.action} for this report?`))return;b.disabled=true;try{await api("resolve-report",{id:b.dataset.report,note,moderation:b.dataset.action});await loadArea("safety");}catch(e){alert(e.message);b.disabled=false;}});
-    root.querySelectorAll("[data-ach]").forEach(b=>b.onclick=async()=>{if(!confirm(`Record ${b.dataset.decision} for this achievement?`))return;b.disabled=true;try{await api("review-achievement",{id:b.dataset.ach,decision:b.dataset.decision});await loadArea("safety");}catch(e){alert(e.message);b.disabled=false;}});
-    root.querySelectorAll("[data-application]").forEach(b=>b.onclick=async()=>{const note=root.querySelector(`[data-note="${CSS.escape(b.dataset.application)}"]`)?.value||"";if(!confirm(`Record ${b.dataset.decision} for this mentor application?`))return;b.disabled=true;try{await api("review-mentor-application",{requestId:b.dataset.application,decision:b.dataset.decision,note});await loadArea("safety");}catch(e){alert(e.message);b.disabled=false;}});
+    root.querySelectorAll("[data-clear]").forEach(b=>b.onclick=async()=>{const decision=b.dataset.decision,confirmation=await askStaffAction({title:"Review mentor clearance",message:`Record ${decision} for this mentor?`,confirmLabel:decision==="approved"?"Approve clearance":"Reject clearance",danger:decision!=="approved",noteLabel:"Private reviewer note (optional)"});if(!confirmation)return;b.disabled=true;try{await api("review-clearance",{mentorId:b.dataset.clear,decision,note:confirmation.note});await loadArea("safety");}catch(e){showStaffNotice(root,e.message,true);b.disabled=false;}});
+    root.querySelectorAll("[data-report]").forEach(b=>b.onclick=async()=>{const action=b.dataset.action,confirmation=await askStaffAction({title:"Review safety report",message:`Record ${action} for this report?`,confirmLabel:action.charAt(0).toUpperCase()+action.slice(1),danger:["ban","suspend"].includes(action),noteLabel:"Private reviewer note (optional)"});if(!confirmation)return;b.disabled=true;try{await api("resolve-report",{id:b.dataset.report,note:confirmation.note,moderation:action});await loadArea("safety");}catch(e){showStaffNotice(root,e.message,true);b.disabled=false;}});
+    root.querySelectorAll("[data-ach]").forEach(b=>b.onclick=async()=>{const decision=b.dataset.decision,confirmation=await askStaffAction({title:"Review achievement",message:`Record ${decision} for this achievement?`,confirmLabel:decision==="approved"?"Approve":"Decline",danger:decision!=="approved"});if(!confirmation)return;b.disabled=true;try{await api("review-achievement",{id:b.dataset.ach,decision});await loadArea("safety");}catch(e){showStaffNotice(root,e.message,true);b.disabled=false;}});
+    root.querySelectorAll("[data-application]").forEach(b=>b.onclick=async()=>{const decision=b.dataset.decision,note=root.querySelector(`[data-note="${CSS.escape(b.dataset.application)}"]`)?.value||"",confirmation=await askStaffAction({title:"Review mentor application",message:`Record ${decision} for this mentor application?`,confirmLabel:decision==="verified"?"Verify mentor":"Reject application",danger:decision!=="verified"});if(!confirmation)return;b.disabled=true;try{await api("review-mentor-application",{requestId:b.dataset.application,decision,note});await loadArea("safety");}catch(e){showStaffNotice(root,e.message,true);b.disabled=false;}});
   }
   async function financeView(root) {
     const d=await api("finance-ledger"), rows=d.rows||[];
@@ -124,8 +144,8 @@
     const activeStaff=d.staff.filter(s=>s.status==="active").length, assignedRoles=d.staff.reduce((count,s)=>count+s.roles.length,0);
     root.insertAdjacentHTML("afterbegin",staffAreaHeader("ADMINISTRATION / ACCESS CONTROL","Admin console","Manage staff access, issue invitations, and inspect the accountable action trail.","Administrator access",[["Active staff",numberFormat.format(activeStaff),"enabled accounts"],["Assigned roles",numberFormat.format(assignedRoles),"across staff"],["Recent audit records",numberFormat.format(d.activity.length),"latest events"]]));
     $("#invite-form").onsubmit=async e=>{e.preventDefault();const roles=[...e.currentTarget.elements.roles.selectedOptions].map(x=>x.value);try{const r=await api("create-invite",{roles});$("#invite-message").innerHTML=`One-time code (copy now):<br><code>${esc(r.invitationCode)}</code>`;}catch(err){$("#invite-message").textContent=err.message;}};
-    root.querySelectorAll("[data-role-user]").forEach(b=>b.onclick=async()=>{b.disabled=true;try{await api("admin-set-staff-role",{userId:b.dataset.roleUser,role:b.dataset.role,grant:b.dataset.grant==="true"});await adminView(root);}catch(e){alert(e.message);b.disabled=false;}});
-    root.querySelectorAll("[data-status-user]").forEach(b=>b.onclick=async()=>{if(!confirm(`${b.dataset.status} this staff account?`))return;b.disabled=true;try{await api("admin-set-staff-status",{userId:b.dataset.statusUser,status:b.dataset.status});await adminView(root);}catch(e){alert(e.message);b.disabled=false;}});
-    root.querySelectorAll("[data-recover-user]").forEach(b=>b.onclick=async()=>{if(!confirm("Suspend this staff account and email a one-time passkey recovery code to its saved recovery address?"))return;b.disabled=true;try{const r=await api("admin-start-recovery",{userId:b.dataset.recoverUser});alert(r.message);await adminView(root);}catch(e){alert(e.message);b.disabled=false;}});
+    root.querySelectorAll("[data-role-user]").forEach(b=>b.onclick=async()=>{b.disabled=true;try{await api("admin-set-staff-role",{userId:b.dataset.roleUser,role:b.dataset.role,grant:b.dataset.grant==="true"});await adminView(root);}catch(e){showStaffNotice(root,e.message,true);b.disabled=false;}});
+    root.querySelectorAll("[data-status-user]").forEach(b=>b.onclick=async()=>{const status=b.dataset.status,confirmation=await askStaffAction({title:"Change staff account status",message:`${status} this staff account?`,confirmLabel:status==="suspended"?"Suspend account":"Reactivate account",danger:status==="suspended"});if(!confirmation)return;b.disabled=true;try{await api("admin-set-staff-status",{userId:b.dataset.statusUser,status});await adminView(root);}catch(e){showStaffNotice(root,e.message,true);b.disabled=false;}});
+    root.querySelectorAll("[data-recover-user]").forEach(b=>b.onclick=async()=>{const confirmation=await askStaffAction({title:"Start passkey recovery",message:"Suspend this staff account and email a one-time passkey recovery code to its saved recovery address?",confirmLabel:"Start recovery",danger:true});if(!confirmation)return;b.disabled=true;try{const r=await api("admin-start-recovery",{userId:b.dataset.recoverUser});await adminView(root);showStaffNotice(root,r.message);}catch(e){showStaffNotice(root,e.message,true);b.disabled=false;}});
   }
 })();
