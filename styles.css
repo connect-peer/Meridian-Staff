@@ -94,12 +94,15 @@
 .activity-more>small{display:block;margin-top:4px;overflow-wrap:anywhere}
 @media(max-width:560px){.activity-log-summary{padding:16px}.activity-log-hint{display:none}.activity-log-content{padding:0 12px 14px}.activity-day>summary{padding:12px}.activity-day-entries{padding:0 12px 6px}.activity-entry{flex-direction:column;gap:6px}.activity-entry time{order:-1;font-size:11px}}
 
-/* Keep role access labels inside the workspace navigation */
-.nav{align-items:center}
-.nav-role-cluster{margin-left:auto;display:flex;align-items:center;justify-content:flex-end;gap:7px;padding-left:16px;border-left:1px solid var(--line)}
-.nav-role-label{margin-right:3px;color:var(--muted);font-size:10px;font-weight:700;letter-spacing:.12em}
-.nav-role-cluster .badge{padding:6px 9px}
-@media(max-width:720px){.nav-role-cluster{flex-basis:100%;margin-left:0;justify-content:flex-start;padding:10px 0 0;border-left:0;border-top:1px solid var(--line)}}
+/* Department navigation in the top header */
+.topbar{gap:16px}
+.top-nav{flex:1;min-width:0;display:flex;align-items:center;justify-content:center;gap:4px}
+.top-nav button{flex:0 0 auto;min-height:40px;padding:8px 12px;border-color:transparent;background:transparent;color:var(--muted);font-size:13px;white-space:nowrap}
+.top-nav button:hover{border-color:var(--line);color:var(--ink)}
+.top-nav button[aria-current=true]{border-color:transparent;border-bottom:2px solid var(--gold);background:#ffe84d0a;color:var(--gold)}
+#nav[hidden],#account[hidden]{display:none}
+@media(max-width:900px){.topbar{gap:8px;padding-right:20px;padding-left:20px}.brand img{width:135px}.top-nav button{padding-right:8px;padding-left:8px;font-size:12px}#staff-name{max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+@media(max-width:720px){.topbar{height:auto;min-height:76px;flex-wrap:wrap;padding:12px 16px}.top-nav{order:3;flex:1 0 100%;justify-content:flex-start;overflow-x:auto;padding-bottom:4px;scrollbar-width:thin}.top-nav button{min-height:38px}#account{order:2;margin-left:auto}}
 
 /* Meridian-styled replacement for browser confirm/prompt boxes */
 .staff-action-dialog{width:min(520px,calc(100% - 28px));max-width:520px;margin:auto;padding:0;border:1px solid #786f37;background:linear-gradient(145deg,#1a1a18,#111112 72%);color:var(--ink);box-shadow:0 28px 90px #000b}

@@ -31,8 +31,8 @@
   function showWorkspace(profile) {
     current = profile; $("#login-panel").hidden = true; $("#workspace").hidden = false; $("#account").hidden = false; $("#staff-name").textContent = profile.displayName;
     const entries = [["safety","Safety"],["finance","Finance"],["metrics","Metrics"],["admin","Admin"]].filter(([r]) => profile.roles.includes(r));
-    const accessBadges=`<div class="nav-role-cluster" aria-label="Your staff roles"><span class="nav-role-label">ACCESS</span>${profile.roles.map(r=>`<span class="badge">${esc(r)}</span>`).join("")}</div>`;
-    $("#nav").innerHTML = entries.map(([r,label],i) => `<button data-area="${r}" aria-current="${i===0}">${label}</button>`).join("")+accessBadges;
+    $("#nav").innerHTML = entries.map(([r,label],i) => `<button data-area="${r}" aria-current="${i===0}">${label}</button>`).join("");
+    $("#nav").hidden = entries.length === 0;
     $("#nav").querySelectorAll("button").forEach(btn => btn.addEventListener("click", () => { $("#nav").querySelectorAll("button").forEach(x => x.setAttribute("aria-current", String(x===btn))); loadArea(btn.dataset.area); }));
     if (entries.length) loadArea(entries[0][0]);
   }
@@ -61,7 +61,7 @@
     const f = new FormData($("#bootstrap-form")), result = await api("bootstrap-admin", { bootstrapSecret:f.get("secret") });
     $("#bootstrap-result").innerHTML = `Copy this one-time invitation code now:<br><code>${esc(result.invitationCode)}</code><br>Expires ${new Date(result.expiresAt).toLocaleString()}.`; $("#setup-form [name=invite]").value = result.invitationCode; $("#bootstrap-form [name=secret]").value = "";
   }));
-  $("#sign-out").addEventListener("click", async () => { await supabase.auth.signOut(); current = null; $("#workspace").hidden = true; $("#account").hidden = true; $("#login-panel").hidden = false; });
+  $("#sign-out").addEventListener("click", async () => { await supabase.auth.signOut(); current = null; $("#workspace").hidden = true; $("#account").hidden = true; $("#nav").hidden = true; $("#login-panel").hidden = false; });
 
   const card = (title, body, wide=false) => `<section class="card${wide?" wide-card":""}"><h2>${title}</h2>${body}</section>`;
   const empty = text => `<div class="empty">${esc(text)}</div>`;
