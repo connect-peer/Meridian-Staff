@@ -28,9 +28,9 @@ async function actor(req: Request, roles: string[] = [], allowPending = false) {
   const token = auth.slice(7), userClient = createClient(URL, ANON, { global: { headers: { Authorization: auth } }, auth: { persistSession: false, autoRefreshToken: false } });
   const { data: authData, error: authError } = await userClient.auth.getUser(token);
   if (authError || !authData.user) throw new Error("Your sign-in expired. Sign in again.");
-  const { data: staff } = await admin.from("meridian_staff_accounts").select("user_id,username,display_name,status,recovery_email").eq("user_id", authData.user.id).maybeSingle();
+  const { data: staff } = await admin.from("meridian_portal_staff_accounts").select("user_id,username,display_name,status,recovery_email").eq("user_id", authData.user.id).maybeSingle();
   if (!staff || (!allowPending && staff.status !== "active")) throw new Error("This staff account is not active.");
-  const { data: grants, error } = await admin.from("meridian_staff_roles").select("role").eq("user_id", staff.user_id);
+  const { data: grants, error } = await admin.from("meridian_portal_staff_roles").select("role").eq("user_id", staff.user_id);
   if (error) throw error;
   const assigned = (grants || []).map((x: { role: string }) => x.role);
   const effective = assigned.includes("admin") ? ["admin", "safety", "finance", "metrics"] : assigned;
@@ -39,7 +39,7 @@ async function actor(req: Request, roles: string[] = [], allowPending = false) {
 }
 
 async function audit(a: Awaited<ReturnType<typeof actor>>, action: string, targetType?: string, targetId?: string, details: Record<string, unknown> = {}) {
-  const { error } = await admin.from("meridian_staff_audit_log").insert({ actor_user_id: a.user.id, actor_username: a.staff.username, action, target_type: targetType || null, target_id: targetId || null, details });
+  const { error } = await admin.from("meridian_portal_staff_audit_log").insert({ actor_user_id: a.user.id, actor_username: a.staff.username, action, target_type: targetType || null, target_id: targetId || null, details });
   if (error) throw error;
 }
 
@@ -74,27 +74,27 @@ Deno.serve(async req => {
       const code = String(b.inviteCode || "").trim(), username = cleanName(b.username, 40), normalized = username.toLowerCase(), displayName = cleanName(b.displayName, 80), email = cleanEmail(b.email);
       if (!/^[0-9a-f]{64}$/i.test(code) || username.length < 3 || !/^[a-z0-9._-]+$/.test(normalized) || !displayName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return fail("Check the invitation, username, name, and recovery email.");
       const inviteHash = await sha(code), now = new Date().toISOString();
-      const { data: invite, error } = await admin.from("meridian_staff_invites").select("id,expires_at,used_at").eq("code_hash", inviteHash).maybeSingle();
+      const { data: invite, error } = await admin.from("meridian_portal_staff_invites").select("id,expires_at,used_at").eq("code_hash", inviteHash).maybeSingle();
       if (error) throw error;
       if (!invite || invite.used_at || Date.parse(invite.expires_at) <= Date.now()) return fail("That invitation is invalid, expired, or already used.", 403);
-      const { data: recent, error: recentError } = await admin.from("meridian_staff_setup_challenges").select("created_at").eq("recovery_email", email).gte("created_at", new Date(Date.now() - 60 * 60_000).toISOString());
+      const { data: recent, error: recentError } = await admin.from("meridian_portal_staff_setup_challenges").select("created_at").eq("recovery_email", email).gte("created_at", new Date(Date.now() - 60 * 60_000).toISOString());
       if (recentError) throw recentError;
       if ((recent || []).length >= 5 || (recent || []).some((r: { created_at: string }) => Date.now() - Date.parse(r.created_at) < 60_000)) return fail("Please wait before requesting another setup code.", 429);
-      if (await admin.from("meridian_staff_accounts").select("user_id").eq("username_normalized", normalized).maybeSingle().then(x => x.data)) return fail("That staff username is already taken.", 409);
+      if (await admin.from("meridian_portal_staff_accounts").select("user_id").eq("username_normalized", normalized).maybeSingle().then(x => x.data)) return fail("That staff username is already taken.", 409);
       const otp = randomDigits();
-      const { data: challenge, error: insertError } = await admin.from("meridian_staff_setup_challenges").insert({ invite_hash: inviteHash, username, username_normalized: normalized, display_name: displayName, recovery_email: email, code_hash: await sha(otp), expires_at: new Date(Date.now() + 10 * 60_000).toISOString() }).select("id").single();
+      const { data: challenge, error: insertError } = await admin.from("meridian_portal_staff_setup_challenges").insert({ invite_hash: inviteHash, username, username_normalized: normalized, display_name: displayName, recovery_email: email, code_hash: await sha(otp), expires_at: new Date(Date.now() + 10 * 60_000).toISOString() }).select("id").single();
       if (insertError) throw insertError;
-      try { await sendSetupEmail(email, otp); } catch(e) { await admin.from("meridian_staff_setup_challenges").delete().eq("id",challenge.id); throw e; }
+      try { await sendSetupEmail(email, otp); } catch(e) { await admin.from("meridian_portal_staff_setup_challenges").delete().eq("id",challenge.id); throw e; }
       return json(200, { ok: true, challengeId: challenge.id, message: "Check the recovery email for a one-time setup code." });
     }
 
     if(action==="admin-start-recovery"){
       const a=await actor(req,["admin"]), userId=String(b.userId||"");if(!/^[0-9a-f-]{36}$/i.test(userId))return fail("Choose a valid staff account.");
-      const {data:target,error}=await admin.from("meridian_staff_accounts").select("user_id,username,username_normalized,display_name,recovery_email,status").eq("user_id",userId).maybeSingle();if(error)throw error;if(!target||target.status==="suspended")return fail("Only an active or setup-pending staff account can start recovery.",409);
-      const {data:recent,error:recentError}=await admin.from("meridian_staff_setup_challenges").select("created_at").eq("recovery_email",target.recovery_email).gte("created_at",new Date(Date.now()-60*60_000).toISOString());if(recentError)throw recentError;if((recent||[]).length>=5)return fail("Please wait before starting another recovery request.",429);
-      const code=randomDigits(), challenge=await admin.from("meridian_staff_setup_challenges").insert({mode:"recovery",recovery_user_id:userId,username:target.username,username_normalized:target.username_normalized,display_name:target.display_name,recovery_email:target.recovery_email,code_hash:await sha(code),expires_at:new Date(Date.now()+10*60_000).toISOString()}).select("id").single();if(challenge.error)throw challenge.error;
-      const changed=await admin.from("meridian_staff_accounts").update({status:"setup_pending",updated_at:new Date().toISOString()}).eq("user_id",userId).in("status",["active","setup_pending"]);if(changed.error){await admin.from("meridian_staff_setup_challenges").delete().eq("id",challenge.data.id);throw changed.error;}
-      try{await sendSetupEmail(target.recovery_email,code);}catch(e){await admin.from("meridian_staff_accounts").update({status:target.status,updated_at:new Date().toISOString()}).eq("user_id",userId).eq("status","setup_pending");await admin.from("meridian_staff_setup_challenges").delete().eq("id",challenge.data.id);throw e;}
+      const {data:target,error}=await admin.from("meridian_portal_staff_accounts").select("user_id,username,username_normalized,display_name,recovery_email,status").eq("user_id",userId).maybeSingle();if(error)throw error;if(!target||target.status==="suspended")return fail("Only an active or setup-pending staff account can start recovery.",409);
+      const {data:recent,error:recentError}=await admin.from("meridian_portal_staff_setup_challenges").select("created_at").eq("recovery_email",target.recovery_email).gte("created_at",new Date(Date.now()-60*60_000).toISOString());if(recentError)throw recentError;if((recent||[]).length>=5)return fail("Please wait before starting another recovery request.",429);
+      const code=randomDigits(), challenge=await admin.from("meridian_portal_staff_setup_challenges").insert({mode:"recovery",recovery_user_id:userId,username:target.username,username_normalized:target.username_normalized,display_name:target.display_name,recovery_email:target.recovery_email,code_hash:await sha(code),expires_at:new Date(Date.now()+10*60_000).toISOString()}).select("id").single();if(challenge.error)throw challenge.error;
+      const changed=await admin.from("meridian_portal_staff_accounts").update({status:"setup_pending",updated_at:new Date().toISOString()}).eq("user_id",userId).in("status",["active","setup_pending"]);if(changed.error){await admin.from("meridian_portal_staff_setup_challenges").delete().eq("id",challenge.data.id);throw changed.error;}
+      try{await sendSetupEmail(target.recovery_email,code);}catch(e){await admin.from("meridian_portal_staff_accounts").update({status:target.status,updated_at:new Date().toISOString()}).eq("user_id",userId).eq("status","setup_pending");await admin.from("meridian_portal_staff_setup_challenges").delete().eq("id",challenge.data.id);throw e;}
       await audit(a,"staff_passkey_recovery_started","staff_account",userId);return json(200,{ok:true,message:"A recovery code was sent to the staff member’s verified recovery email."});
     }
 
@@ -103,7 +103,7 @@ Deno.serve(async req => {
       let challengeId=String(b.challengeId||"");
       if(action==="complete-recovery"){
         const username=cleanName(b.username,40).toLowerCase(), email=cleanEmail(b.email);
-        const {data:challenge,error:lookupError}=await admin.from("meridian_staff_setup_challenges").select("id").eq("mode","recovery").eq("username_normalized",username).eq("recovery_email",email).is("used_at",null).gte("expires_at",new Date().toISOString()).order("created_at",{ascending:false}).limit(1).maybeSingle();if(lookupError)throw lookupError;challengeId=challenge?.id||"";
+        const {data:challenge,error:lookupError}=await admin.from("meridian_portal_staff_setup_challenges").select("id").eq("mode","recovery").eq("username_normalized",username).eq("recovery_email",email).is("used_at",null).gte("expires_at",new Date().toISOString()).order("created_at",{ascending:false}).limit(1).maybeSingle();if(lookupError)throw lookupError;challengeId=challenge?.id||"";
       }
       if (!/^[0-9a-f-]{36}$/i.test(challengeId) || !/^\d{6}$/.test(code)) return fail("Enter the six-digit email code.");
       const { data: setup, error } = await admin.rpc("meridian_staff_consume_setup", { p_challenge: challengeId, p_code_hash: await sha(code) });
@@ -121,12 +121,12 @@ Deno.serve(async req => {
         const { data: created, error: createError } = await admin.auth.admin.createUser({ email: internalEmail, password: temporaryPassword, email_confirm: true, app_metadata: { meridian_staff: true }, user_metadata: {} });
         if (createError || !created.user) throw createError || new Error("Could not create the staff login.");
         userId = created.user.id;
-        const account = await admin.from("meridian_staff_accounts").insert({ user_id: userId, username: item.username, username_normalized: item.username_normalized, display_name: item.display_name, recovery_email: item.recovery_email, internal_email: internalEmail, status: "setup_pending" });
+        const account = await admin.from("meridian_portal_staff_accounts").insert({ user_id: userId, username: item.username, username_normalized: item.username_normalized, display_name: item.display_name, recovery_email: item.recovery_email, internal_email: internalEmail, status: "setup_pending" });
         if (account.error) { await admin.auth.admin.deleteUser(userId); throw account.error; }
         const roleRows = item.roles.map((role: string) => ({ user_id: userId, role }));
-        const grant = await admin.from("meridian_staff_roles").insert(roleRows);
+        const grant = await admin.from("meridian_portal_staff_roles").insert(roleRows);
         if (grant.error) { await admin.auth.admin.deleteUser(userId); throw grant.error; }
-        await admin.from("meridian_staff_audit_log").insert({actor_user_id:userId,actor_username:item.username,action:"staff_account_setup_started",target_type:"staff_account",target_id:userId,details:{roles:item.roles}});
+        await admin.from("meridian_portal_staff_audit_log").insert({actor_user_id:userId,actor_username:item.username,action:"staff_account_setup_started",target_type:"staff_account",target_id:userId,details:{roles:item.roles}});
       }
       const sessionClient = createClient(URL, ANON, { auth: { persistSession: false, autoRefreshToken: false } });
       const { data: signed, error: signError } = await sessionClient.auth.signInWithPassword({ email: internalEmail, password: temporaryPassword });
@@ -140,7 +140,7 @@ Deno.serve(async req => {
         const { data: passkeys, error } = await admin.auth.admin.passkey.listPasskeys({ userId: a.user.id });
         if (error) throw error;
         if (!passkeys?.length) return fail("Register a passkey before finishing account setup.", 403);
-        const { error: updateError } = await admin.from("meridian_staff_accounts").update({ status: "active", activated_at: new Date().toISOString(), updated_at: new Date().toISOString() }).eq("user_id", a.user.id).eq("status", "setup_pending");
+        const { error: updateError } = await admin.from("meridian_portal_staff_accounts").update({ status: "active", activated_at: new Date().toISOString(), updated_at: new Date().toISOString() }).eq("user_id", a.user.id).eq("status", "setup_pending");
         if (updateError) throw updateError;
       }
       const active = await actor(req);
@@ -269,7 +269,7 @@ Deno.serve(async req => {
     if (action === "admin-staff") {
       const a=await actor(req,["admin"]);
       await audit(a,"staff_roster_viewed","staff_roster");
-      const [accounts,roles,activity] = await Promise.all([admin.from("meridian_staff_accounts").select("user_id,username,display_name,recovery_email,status,created_at,activated_at").order("created_at"),admin.from("meridian_staff_roles").select("user_id,role,granted_at"),admin.from("meridian_staff_audit_log").select("actor_username,action,target_type,target_id,details,created_at").order("created_at",{ascending:false}).limit(100)]);
+      const [accounts,roles,activity] = await Promise.all([admin.from("meridian_portal_staff_accounts").select("user_id,username,display_name,recovery_email,status,created_at,activated_at").order("created_at"),admin.from("meridian_portal_staff_roles").select("user_id,role,granted_at"),admin.from("meridian_portal_staff_audit_log").select("actor_username,action,target_type,target_id,details,created_at").order("created_at",{ascending:false}).limit(100)]);
       if(accounts.error||roles.error||activity.error) throw accounts.error||roles.error||activity.error;
       return json(200,{staff:(accounts.data||[]).map((s:any)=>({...s,roles:(roles.data||[]).filter((r:any)=>r.user_id===s.user_id).map((r:any)=>r.role)})),activity:activity.data||[]});
     }
@@ -277,27 +277,27 @@ Deno.serve(async req => {
     if(action==="admin-set-staff-role"){
       const a=await actor(req,["admin"]), userId=String(b.userId||""), role=String(b.role||""), grant=Boolean(b.grant);
       if(!/^[0-9a-f-]{36}$/i.test(userId)||!rolesAllowed.has(role))return fail("Choose a valid staff account and role.");
-      const target=await admin.from("meridian_staff_accounts").select("username,status").eq("user_id",userId).maybeSingle();if(target.error)throw target.error;if(!target.data)return fail("Staff account not found.",404);
-      const currentRole=await admin.from("meridian_staff_roles").select("role").eq("user_id",userId).eq("role",role).maybeSingle();if(currentRole.error)throw currentRole.error;
+      const target=await admin.from("meridian_portal_staff_accounts").select("username,status").eq("user_id",userId).maybeSingle();if(target.error)throw target.error;if(!target.data)return fail("Staff account not found.",404);
+      const currentRole=await admin.from("meridian_portal_staff_roles").select("role").eq("user_id",userId).eq("role",role).maybeSingle();if(currentRole.error)throw currentRole.error;
       if(!grant && role==="admin" && currentRole.data){
-        const activeAdmins=await admin.from("meridian_staff_roles").select("user_id,meridian_staff_accounts!inner(status)").eq("role","admin").eq("meridian_staff_accounts.status","active");if(activeAdmins.error)throw activeAdmins.error;
+        const activeAdmins=await admin.from("meridian_portal_staff_roles").select("user_id,meridian_portal_staff_accounts!inner(status)").eq("role","admin").eq("meridian_portal_staff_accounts.status","active");if(activeAdmins.error)throw activeAdmins.error;
         if((activeAdmins.data||[]).length<=1)return fail("The only active Admin cannot lose Admin access.",409);
       }
       await audit(a,grant?"staff_role_grant_attempted":"staff_role_revoke_attempted","staff_account",userId,{role});
-      const result=grant?await admin.from("meridian_staff_roles").upsert({user_id:userId,role,granted_by:a.user.id}):await admin.from("meridian_staff_roles").delete().eq("user_id",userId).eq("role",role);
+      const result=grant?await admin.from("meridian_portal_staff_roles").upsert({user_id:userId,role,granted_by:a.user.id}):await admin.from("meridian_portal_staff_roles").delete().eq("user_id",userId).eq("role",role);
       if(result.error)throw result.error;await audit(a,grant?"staff_role_granted":"staff_role_revoked","staff_account",userId,{role});return json(200,{ok:true});
     }
 
     if(action==="admin-set-staff-status"){
       const a=await actor(req,["admin"]), userId=String(b.userId||""), status=String(b.status||"");
       if(!/^[0-9a-f-]{36}$/i.test(userId)||!["active","suspended"].includes(status))return fail("Choose a valid staff account status.");
-      const target=await admin.from("meridian_staff_accounts").select("username,status").eq("user_id",userId).maybeSingle();if(target.error)throw target.error;if(!target.data)return fail("Staff account not found.",404);
+      const target=await admin.from("meridian_portal_staff_accounts").select("username,status").eq("user_id",userId).maybeSingle();if(target.error)throw target.error;if(!target.data)return fail("Staff account not found.",404);
       if(status==="suspended"){
-        const isAdmin=await admin.from("meridian_staff_roles").select("user_id").eq("user_id",userId).eq("role","admin").maybeSingle();if(isAdmin.error)throw isAdmin.error;
-        if(isAdmin.data){const activeAdmins=await admin.from("meridian_staff_roles").select("user_id,meridian_staff_accounts!inner(status)").eq("role","admin").eq("meridian_staff_accounts.status","active");if(activeAdmins.error)throw activeAdmins.error;if((activeAdmins.data||[]).length<=1)return fail("The only active Admin cannot be suspended.",409);}
+        const isAdmin=await admin.from("meridian_portal_staff_roles").select("user_id").eq("user_id",userId).eq("role","admin").maybeSingle();if(isAdmin.error)throw isAdmin.error;
+        if(isAdmin.data){const activeAdmins=await admin.from("meridian_portal_staff_roles").select("user_id,meridian_portal_staff_accounts!inner(status)").eq("role","admin").eq("meridian_portal_staff_accounts.status","active");if(activeAdmins.error)throw activeAdmins.error;if((activeAdmins.data||[]).length<=1)return fail("The only active Admin cannot be suspended.",409);}
       }
       await audit(a,`staff_account_${status}_attempted`,"staff_account",userId);
-      const {error}=await admin.from("meridian_staff_accounts").update({status,updated_at:new Date().toISOString()}).eq("user_id",userId);if(error)throw error;await audit(a,`staff_account_${status}`,"staff_account",userId);return json(200,{ok:true});
+      const {error}=await admin.from("meridian_portal_staff_accounts").update({status,updated_at:new Date().toISOString()}).eq("user_id",userId);if(error)throw error;await audit(a,`staff_account_${status}`,"staff_account",userId);return json(200,{ok:true});
     }
 
     if (action === "resolve-report") {
@@ -325,7 +325,7 @@ Deno.serve(async req => {
 
 async function createInvite(inviteRoles: string[], createdBy: string | null) {
   const code = randomHex(32), expiresAt = new Date(Date.now() + 48 * 60 * 60_000).toISOString();
-  const { error } = await admin.from("meridian_staff_invites").insert({ code_hash: await sha(code), roles: inviteRoles, created_by: createdBy, expires_at: expiresAt });
+  const { error } = await admin.from("meridian_portal_staff_invites").insert({ code_hash: await sha(code), roles: inviteRoles, created_by: createdBy, expires_at: expiresAt });
   if (error) throw error;
   return json(200, { ok: true, invitationCode: code, roles: inviteRoles, expiresAt, message: "Copy this one-time code now. It is not shown again." });
 }
