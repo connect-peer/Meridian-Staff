@@ -251,19 +251,24 @@ Deno.serve(async req => {
 
     if (action === "metrics") {
       const a=await actor(req,["metrics"]);
-      const [total,recent,openReports,availableMentors,learners,mentors,...statusRows] = await Promise.all([
+      const trendStart = new Date(); trendStart.setUTCHours(0,0,0,0); trendStart.setUTCDate(trendStart.getUTCDate()-29);
+      const [total,recent,dailyRows,openReports,availableMentors,learners,mentors,...statusRows] = await Promise.all([
         admin.from("peer_sessions").select("id",{count:"exact",head:true}),
         admin.from("peer_sessions").select("id",{count:"exact",head:true}).gte("created_at",new Date(Date.now()-30*864e5).toISOString()),
+        admin.from("peer_sessions").select("created_at").gte("created_at",trendStart.toISOString()),
         admin.from("reports").select("id",{count:"exact",head:true}).in("status",["new","open","pending"]),
         admin.from("tutor_profiles").select("user_id",{count:"exact",head:true}).eq("is_available",true),
         admin.from("profiles").select("id",{count:"exact",head:true}).in("role",["learner","student","both"]),
         admin.from("profiles").select("id",{count:"exact",head:true}).in("role",["mentor","both","tutor"]),
         ...["pending","confirmed","declined","cancelled","completed","no_show"].map(status=>admin.from("peer_sessions").select("id",{count:"exact",head:true}).eq("status",status))
       ]);
-      for(const x of [total,recent,openReports,availableMentors,learners,mentors,...statusRows]) if(x.error) throw x.error;
+      for(const x of [total,recent,dailyRows,openReports,availableMentors,learners,mentors,...statusRows]) if(x.error) throw x.error;
       const statuses:Record<string,number>={};["pending","confirmed","declined","cancelled","completed","no_show"].forEach((status,i)=>statuses[status]=statusRows[i].count||0);
+      const dailySessions=Array.from({length:30},(_,i)=>{const day=new Date(trendStart);day.setUTCDate(day.getUTCDate()+i);return {date:day.toISOString().slice(0,10),count:0};});
+      const dailyIndex=new Map(dailySessions.map((x,i)=>[x.date,i]));
+      for(const row of dailyRows.data||[]){const index=dailyIndex.get(String(row.created_at).slice(0,10));if(index!==undefined)dailySessions[index].count++;}
       await audit(a,"metrics_viewed","metrics_dashboard");
-      return json(200,{sessionsTotal:total.count||0,sessionsLast30Days:recent.count||0,sessionStatuses:statuses,openReports:openReports.count||0,availableMentors:availableMentors.count||0,learnerAccounts:learners.count||0,mentorAccounts:mentors.count||0});
+      return json(200,{sessionsTotal:total.count||0,sessionsLast30Days:recent.count||0,dailySessions,sessionStatuses:statuses,openReports:openReports.count||0,availableMentors:availableMentors.count||0,learnerAccounts:learners.count||0,mentorAccounts:mentors.count||0});
     }
 
     if (action === "admin-staff") {
@@ -320,7 +325,14 @@ Deno.serve(async req => {
     }
 
     return fail("Choose a supported Meridian staff action.",400);
-  } catch (e) { return fail(e instanceof Error ? e.message : "Meridian could not complete that request.",400); }
+  } catch (e) {
+    const detail = e && typeof e === "object" ? e as { message?: unknown; code?: unknown } : undefined;
+    console.error("meridian-staff request failed", {
+      code: typeof detail?.code === "string" ? detail.code : undefined,
+      message: e instanceof Error ? e.message : typeof detail?.message === "string" ? detail.message : "Unknown error",
+    });
+    return fail("Meridian could not complete that request.", 400);
+  }
 });
 
 async function createInvite(inviteRoles: string[], createdBy: string | null) {
