@@ -1,6 +1,8 @@
 (() => {
   const cfg = window.MERIDIAN_STAFF_CONFIG;
-  const supabase = window.supabase.createClient(cfg.supabaseUrl, cfg.publishableKey, { auth: { experimental: { passkey: true } } });
+  // Staff access must begin with a passkey ceremony on every fresh page load.
+  // Keep Supabase sessions in memory only; never restore one from browser storage.
+  const supabase = window.supabase.createClient(cfg.supabaseUrl, cfg.publishableKey, { auth: { experimental: { passkey: true }, persistSession: false } });
   const $ = (s) => document.querySelector(s), esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
   let current = null, setupChallenge = null;
   async function api(action, payload = {}) { const { data, error } = await supabase.functions.invoke(cfg.functionName, { body: { action, ...payload } }); if (error) { let message = error.message; try { message = (await error.context.json()).error || message; } catch {} throw new Error(message); } if (data?.error) throw new Error(data.error); return data || {}; }
@@ -13,10 +15,6 @@
     $("#nav").innerHTML = entries.map(([r,label],i) => `<button data-area="${r}" aria-current="${i===0}">${label}</button>`).join("");
     $("#nav").querySelectorAll("button").forEach(btn => btn.addEventListener("click", () => { $("#nav").querySelectorAll("button").forEach(x => x.setAttribute("aria-current", String(x===btn))); loadArea(btn.dataset.area); }));
     if (entries.length) loadArea(entries[0][0]);
-  }
-  async function refreshSession() {
-    const { data } = await supabase.auth.getSession(); if (!data.session) return;
-    try { const p = await api("me"); if (p.setupPending) { $("#login-message").textContent = "Register a passkey to finish setup."; $("#register-passkey").hidden = false; } else showWorkspace(p); } catch { await supabase.auth.signOut(); }
   }
   $("#passkey-login").addEventListener("click", busy($("#passkey-login"), async () => {
     if (!window.PublicKeyCredential) throw new Error("This browser does not support passkeys. Try an updated browser on HTTPS.");
@@ -47,6 +45,29 @@
 
   const card = (title, body, wide=false) => `<section class="card${wide?" wide-card":""}"><h2>${title}</h2>${body}</section>`;
   const empty = text => `<div class="empty">${esc(text)}</div>`;
+  const numberFormat = new Intl.NumberFormat("en-IN");
+  const moneyFormat = new Intl.NumberFormat("en-IN", { style:"currency", currency:"INR", maximumFractionDigits:0 });
+  const metricTile = (label, value, note) => `<section class="card kpi-card"><div class="kpi-label">${esc(label)}</div><div class="kpi-value">${esc(value)}</div><div class="kpi-note">${esc(note)}</div></section>`;
+  const chartCard = (title, body, wide=false) => `<section class="card chart-card${wide?" wide-card":""}"><h2>${esc(title)}</h2>${body}</section>`;
+  function lineChart(points, label) {
+    const values=points.map(p=>Number(p.count)||0), max=Math.max(1,...values), width=760, height=250, left=42, right=18, top=18, bottom=36, plotW=width-left-right, plotH=height-top-bottom;
+    const coords=values.map((v,i)=>[left+(values.length<2?plotW/2:i*plotW/(values.length-1)),top+plotH-(v/max)*plotH]);
+    const line=coords.map(p=>p.join(",")).join(" "), area=`${left},${top+plotH} ${line} ${left+plotW},${top+plotH}`;
+    const grid=[0,.5,1].map(f=>{const y=top+plotH*f, n=Math.round(max*(1-f));return `<line class="chart-grid-line" x1="${left}" y1="${y}" x2="${left+plotW}" y2="${y}"/><text class="chart-axis" x="4" y="${y+4}">${n}</text>`;}).join("");
+    const first=points[0]?.date||"", last=points.at(-1)?.date||"";
+    const svg=`<div class="chart-wrap"><svg class="chart-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="${esc(label)}"><title>${esc(label)}</title>${grid}<polygon class="chart-area" points="${area}"/><polyline class="chart-line" points="${line}"/></svg></div><div class="chart-foot"><span>${esc(first)}</span><span>Last 30 days</span><span>${esc(last)}</span></div>`;
+    return values.some(v=>v>0)?svg:empty("No sessions were created in the last 30 days.");
+  }
+  function statusBars(entries, total, format=value=>numberFormat.format(value)) {
+    if(!total)return empty("No session data yet.");
+    const max=Math.max(1,...entries.map(([,v])=>Number(v)||0));
+    return `<div class="status-bars" role="list">${entries.map(([name,value])=>`<div class="status-bar-row" role="listitem"><div class="status-bar-heading"><span>${esc(name.replaceAll("_"," "))}</span><strong>${esc(format(value))}</strong></div><div class="bar-track"><span class="bar-fill" style="width:${Math.max(0,Math.min(100,(Number(value)||0)/max*100))}%"></span></div></div>`).join("")}</div>`;
+  }
+  function monthlyBars(entries, label="Gross value by month") {
+    const max=Math.max(1,...entries.map(x=>x.value));
+    const hasValue=entries.some(x=>x.value>0);
+    return `${!hasValue?`<p class="small muted">No captured payment value has been recorded in this period; bars will appear when payments are captured.</p>`:""}<div class="month-chart" role="img" aria-label="${esc(label)}">${entries.map(x=>`<div class="month-column"><span class="month-value">${esc(moneyFormat.format(x.value))}</span><div class="month-track"><span style="height:${Math.max(3,x.value/max*100)}%"></span></div><span class="month-label">${esc(x.label)}</span></div>`).join("")}</div>`;
+  }
   async function loadArea(area) {
     const root = $("#view"); root.innerHTML = `<div class="empty">Loading ${esc(area)} workspace…</div>`;
     try {
@@ -71,11 +92,20 @@
   }
   async function financeView(root) {
     const d=await api("finance-ledger"), rows=d.rows||[];
-    const body=rows.length?rows.map(x=>`<div class="row"><div><strong>${esc(x.mentor_name)} · ₹${Number(x.gross_inr).toFixed(2)}</strong><small>${x.starts_at?new Date(x.starts_at).toLocaleString():"Session date unavailable"} · ${esc(x.session_status)} · payment ${esc(x.payment_status)}</small></div><div><span class="badge">${esc(x.payout_status)}</span>${x.razorpay_transfer_id?`<small>${esc(x.razorpay_transfer_id)}</small>`:""}</div></div>`).join(""):empty("No settlement records yet.");
-    root.innerHTML=card("Payments, refunds and settlements",`<p>Review payment and payout status. Refunds initiated by existing booking flows appear here; completed mentor payments show their transfer reference.</p>${body}`,true);
+    const captured=rows.filter(x=>x.payment_status==="captured"), refunded=rows.filter(x=>x.payment_status==="refunded"), refundPending=rows.filter(x=>x.payment_status==="refund_pending");
+    const sum=(list,key)=>list.reduce((total,x)=>total+(Number(x[key])||0),0), grossCaptured=sum(captured,"gross_inr"), platformRevenue=sum(captured,"platform_fee_inr"), mentorShare=sum(captured,"mentor_amount_inr"), paid=sum(rows.filter(x=>x.payout_status==="paid"),"mentor_amount_inr"), awaiting=sum(rows.filter(x=>["captured","waiting_for_completion","payout_pending","payout_setup_required"].includes(x.payout_status)),"mentor_amount_inr"), refundedBookingValue=sum(refunded,"gross_inr");
+    const payoutCounts=Object.entries(rows.reduce((out,x)=>{const key=x.payout_status||"unknown";out[key]=(out[key]||0)+1;return out;},{})).sort((a,b)=>b[1]-a[1]);
+    const monthStart=new Date();monthStart.setUTCDate(1);monthStart.setUTCHours(0,0,0,0);monthStart.setUTCMonth(monthStart.getUTCMonth()-5);
+    const months=Array.from({length:6},(_,i)=>{const date=new Date(monthStart);date.setUTCMonth(date.getUTCMonth()+i);return {key:date.toISOString().slice(0,7),label:date.toLocaleDateString("en-IN",{month:"short",timeZone:"UTC"}),revenue:0,gross:0};});
+    const monthIndex=new Map(months.map((x,i)=>[x.key,i]));for(const row of captured){const i=monthIndex.get(String(row.starts_at||"").slice(0,7));if(i!==undefined){months[i].revenue+=Number(row.platform_fee_inr)||0;months[i].gross+=Number(row.gross_inr)||0;}}
+    const revenueMonths=months.map(({key,label,revenue})=>({key,label,value:revenue})), grossMonths=months.map(({key,label,gross})=>({key,label,value:gross}));
+    const refunds=rows.length?`<div class="finance-refund-summary"><div><span>Refunded bookings</span><strong>${numberFormat.format(refunded.length)}</strong><small>${moneyFormat.format(refundedBookingValue)} gross booking value</small></div><div><span>Refunds pending</span><strong>${numberFormat.format(refundPending.length)}</strong><small>Awaiting provider confirmation</small></div></div><p class="small muted">The current ledger records refund status, not the exact cash refund amount. “Gross booking value” is the original booking total, not a confirmed refund transfer.</p>`:empty("No refund records yet.");
+    const settlements=rows.length?rows.map(x=>`<div class="row"><div><strong>${esc(x.mentor_name)} · ${esc(moneyFormat.format(Number(x.gross_inr)||0))}</strong><small>${x.starts_at?new Date(x.starts_at).toLocaleString():"Session date unavailable"} · ${esc(x.session_status)} · payment ${esc(x.payment_status)}</small></div><div><span class="badge">${esc(x.payout_status)}</span>${x.razorpay_transfer_id?`<small>${esc(x.razorpay_transfer_id)}</small>`:""}</div></div>`).join(""):empty("No settlement records yet. Revenue and payout charts will populate when captured payments are recorded.");
+    root.innerHTML=`<div class="dashboard-heading"><div><span class="eyebrow">FINANCE OVERVIEW</span><h2>Revenue, payouts and refunds</h2><p>Meridian revenue is the platform fee on captured payments; booking volume and mentor earnings are shown separately.</p></div><span class="data-period">Latest ${rows.length} records</span></div><div class="kpi-grid finance-kpis">${metricTile("Meridian revenue",moneyFormat.format(platformRevenue),"Platform fees on captured payments")}${metricTile("Captured booking volume",moneyFormat.format(grossCaptured),"Payments captured")}${metricTile("Mentor share",moneyFormat.format(mentorShare),"Share on captured payments")}${metricTile("Paid to mentors",moneyFormat.format(paid),"Payouts marked paid")}${metricTile("Awaiting payout",moneyFormat.format(awaiting),"Captured mentor share not yet paid")}${metricTile("Refunds",numberFormat.format(refunded.length+refundPending.length),`${refunded.length} completed · ${refundPending.length} pending`)}</div><div class="chart-grid">${chartCard("Meridian revenue by month",monthlyBars(revenueMonths,"Meridian platform revenue by month"))}${chartCard("Captured booking volume by month",monthlyBars(grossMonths,"Captured gross booking value by month"))}${chartCard("Payout status",statusBars(payoutCounts,rows.length,v=>`${numberFormat.format(v)} record${v===1?"":"s"}`))}${chartCard("Refund status",refunds)}${chartCard("Recent settlements",settlements,true)}</div>`;
   }
   async function metricsView(root) {
-    const d=await api("metrics"); root.innerHTML=[card("Sessions",`<div class="metric">${d.sessionsTotal}</div><p>${d.sessionsLast30Days} created in the last 30 days</p>`),card("Available mentors",`<div class="metric">${d.availableMentors}</div><p>${d.mentorAccounts} mentor accounts</p>`),card("Safety queue",`<div class="metric">${d.openReports}</div><p>Open reports</p>`),card("Learners",`<div class="metric">${d.learnerAccounts}</div><p>Student accounts</p>`),card("Session statuses",Object.entries(d.sessionStatuses||{}).map(([k,v])=>`<div class="row"><strong>${esc(k)}</strong><span>${v}</span></div>`).join("")||empty("No sessions yet."),true)].join("");
+    const d=await api("metrics"), statuses=Object.entries(d.sessionStatuses||{}), statusTotal=statuses.reduce((sum,[,n])=>sum+(Number(n)||0),0);
+    root.innerHTML=`<div class="dashboard-heading"><div><span class="eyebrow">MERIDIAN PULSE</span><h2>Platform metrics</h2><p>A snapshot of sessions, community and safety activity.</p></div><span class="data-period">Live platform totals</span></div><div class="kpi-grid metrics-kpis">${metricTile("Sessions",numberFormat.format(d.sessionsTotal||0),`${numberFormat.format(d.sessionsLast30Days||0)} in the last 30 days`)}${metricTile("Learners",numberFormat.format(d.learnerAccounts||0),"Student accounts")}${metricTile("Mentors",numberFormat.format(d.mentorAccounts||0),"Mentor accounts")}${metricTile("Available mentors",numberFormat.format(d.availableMentors||0),"Currently available")}${metricTile("Open reports",numberFormat.format(d.openReports||0),"In the safety queue")}${metricTile("Sessions · 30 days",numberFormat.format(d.sessionsLast30Days||0),"Newly created")}</div><div class="chart-grid">${chartCard("Session activity",lineChart(d.dailySessions||[],"Sessions created each day over the last 30 days"))}${chartCard("Session outcomes",statusBars(statuses,statusTotal))}</div>`;
   }
   async function adminView(root) {
     const d=await api("admin-staff");
@@ -87,5 +117,4 @@
     root.querySelectorAll("[data-status-user]").forEach(b=>b.onclick=async()=>{if(!confirm(`${b.dataset.status} this staff account?`))return;b.disabled=true;try{await api("admin-set-staff-status",{userId:b.dataset.statusUser,status:b.dataset.status});await adminView(root);}catch(e){alert(e.message);b.disabled=false;}});
     root.querySelectorAll("[data-recover-user]").forEach(b=>b.onclick=async()=>{if(!confirm("Suspend this staff account and email a one-time passkey recovery code to its saved recovery address?"))return;b.disabled=true;try{const r=await api("admin-start-recovery",{userId:b.dataset.recoverUser});alert(r.message);await adminView(root);}catch(e){alert(e.message);b.disabled=false;}});
   }
-  refreshSession();
 })();
