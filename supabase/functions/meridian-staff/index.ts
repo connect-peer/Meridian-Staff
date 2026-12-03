@@ -43,6 +43,35 @@ async function audit(a: Awaited<ReturnType<typeof actor>>, action: string, targe
   if (error) throw error;
 }
 
+async function applySafetyAccountAction(a: Awaited<ReturnType<typeof actor>>, userId: string, action: string, note: string) {
+  const settings: Record<string, { status: string; suspendedUntil: string | null; banDuration: string | null }> = {
+    warn: { status: "warned", suspendedUntil: null, banDuration: null },
+    suspend: { status: "suspended", suspendedUntil: new Date(Date.now() + 24 * 60 * 60_000).toISOString(), banDuration: "24h" },
+    block: { status: "suspended", suspendedUntil: null, banDuration: "876000h" },
+    ban: { status: "banned", suspendedUntil: null, banDuration: "876000h" },
+    restore: { status: "good_standing", suspendedUntil: null, banDuration: "none" },
+  };
+  const next = settings[action];
+  if (!next) throw new Error("Choose a valid safety action.");
+  const previous = await admin.from("meridian_user_restrictions").select("user_id,account_status,suspended_until,reason,updated_by,staff_updated_by,updated_at").eq("user_id", userId).maybeSingle();
+  if (previous.error) throw previous.error;
+  const auditName = action === "restore" ? "account_restored" : `account_${action === "suspend" ? "suspended" : action === "block" ? "blocked" : action === "ban" ? "banned" : "warned"}`;
+  await audit(a, `${auditName}_attempted`, "member", userId, { note });
+  const saved = await admin.from("meridian_user_restrictions").upsert({ user_id: userId, account_status: next.status, suspended_until: next.suspendedUntil, reason: note || null, updated_by: null, staff_updated_by: a.user.id, updated_at: new Date().toISOString() });
+  if (saved.error) throw saved.error;
+  if (next.banDuration) {
+    const authChange = await admin.auth.admin.updateUserById(userId, { ban_duration: next.banDuration });
+    if (authChange.error) {
+      const rollback = previous.data
+        ? await admin.from("meridian_user_restrictions").upsert(previous.data)
+        : await admin.from("meridian_user_restrictions").delete().eq("user_id", userId);
+      if (rollback.error) console.error("safety restriction rollback failed", { code: rollback.error.code, message: rollback.error.message });
+      throw new Error(rollback.error ? "Sign-in access could not be changed and the prior moderation record could not be restored. Ask an Admin to review this account." : "Sign-in access could not be changed. The previous moderation state was restored.");
+    }
+  }
+  await audit(a, auditName, "member", userId, { note, accountStatus: next.status, suspendedUntil: next.suspendedUntil });
+}
+
 Deno.serve(async req => {
   if (req.method === "OPTIONS") return new Response("ok", { headers });
   if (req.method !== "POST") return fail("Use POST.", 405);
@@ -155,6 +184,81 @@ Deno.serve(async req => {
       return json(200, { displayName: a.staff.display_name, username: a.staff.username, roles: a.effective });
     }
 
+    if (action === "safety-search-people") {
+      const a = await actor(req, ["safety"]), term = cleanName(b.query, 60).replace(/[%_*]/g, "");
+      if (term.length < 2) return fail("Enter at least two characters to search.");
+      const [byName, byUsername, byId] = await Promise.all([
+        admin.from("profiles").select("id,username,display_name,role").ilike("display_name", `%${term}%`).limit(30),
+        admin.from("profiles").select("id,username,display_name,role").ilike("username", `%${term}%`).limit(30),
+        /^[0-9a-f-]{36}$/i.test(term) ? admin.from("profiles").select("id,username,display_name,role").eq("id", term).limit(1) : Promise.resolve({ data: [], error: null }),
+      ]);
+      for (const result of [byName, byUsername, byId]) if (result.error) throw result.error;
+      const people = [...new Map([...(byName.data || []), ...(byUsername.data || []), ...(byId.data || [])].map((p: any) => [p.id, p])).values()].slice(0, 50);
+      const restrictions = people.length ? await admin.from("meridian_user_restrictions").select("user_id,account_status,suspended_until,reason,updated_at").in("user_id", people.map((p: any) => p.id)) : { data: [], error: null };
+      if (restrictions.error) throw restrictions.error;
+      const byUser = new Map((restrictions.data || []).map((r: any) => [r.user_id, r]));
+      await audit(a, "safety_people_searched", "people", undefined, { queryLength: term.length, resultCount: people.length });
+      return json(200, { people: people.map((p: any) => { const restriction: any = byUser.get(p.id); return { userId: p.id, username: p.username, displayName: p.display_name, role: p.role, accountStatus: restriction?.account_status || "good_standing", suspendedUntil: restriction?.suspended_until || null, restrictionReason: restriction?.reason || null }; }) });
+    }
+
+    if (action === "safety-content-feed") {
+      const a = await actor(req, ["safety"]);
+      const [posts, doubts] = await Promise.all([
+        admin.from("posts").select("id,author_id,content,media_url,media_type,created_at").order("created_at", { ascending: false }).limit(50),
+        admin.from("doubts").select("id,author_id,title,body,subject,created_at").order("created_at", { ascending: false }).limit(50),
+      ]);
+      if (posts.error || doubts.error) throw posts.error || doubts.error;
+      const ids = [...new Set([...(posts.data || []).map((x: any) => x.author_id), ...(doubts.data || []).map((x: any) => x.author_id)])];
+      const profiles = ids.length ? await admin.from("profiles").select("id,display_name,username").in("id", ids) : { data: [], error: null };
+      if (profiles.error) throw profiles.error;
+      const names = new Map((profiles.data || []).map((p: any) => [p.id, p]));
+      const postItems = await Promise.all((posts.data || []).map(async (x: any) => {
+        let mediaUrl = /^https:\/\//i.test(x.media_url || "") ? x.media_url : null;
+        if (x.media_url && !mediaUrl) { const signed = await admin.storage.from("post-media").createSignedUrl(x.media_url, 180); mediaUrl = signed.error ? null : signed.data.signedUrl; }
+        const person: any = names.get(x.author_id) || {};
+        return { id: x.id, type: "post", authorId: x.author_id, author: person.display_name || person.username || "Meridian member", username: person.username, text: x.content, mediaUrl, mediaType: x.media_type, createdAt: x.created_at };
+      }));
+      const doubtItems = (doubts.data || []).map((x: any) => { const person: any = names.get(x.author_id) || {}; return { id: x.id, type: "doubt", authorId: x.author_id, author: person.display_name || person.username || "Meridian member", username: person.username, subject: x.subject, text: x.body || x.title, createdAt: x.created_at }; });
+      const items = [...postItems, ...doubtItems].sort((x, y) => Date.parse(y.createdAt) - Date.parse(x.createdAt));
+      await audit(a, "safety_content_feed_viewed", "community_content", undefined, { posts: postItems.length, doubts: doubtItems.length });
+      return json(200, { items });
+    }
+
+    if (action === "safety-account-action") {
+      const a = await actor(req, ["safety"]), userId = String(b.userId || ""), moderation = String(b.moderation || ""), note = cleanName(b.note, 500);
+      if (!/^[0-9a-f-]{36}$/i.test(userId) || !["warn", "suspend", "block", "ban", "restore"].includes(moderation)) return fail("Choose a valid person and safety action.");
+      if (note.length < 5) return fail("Add a short reason for this safety action.");
+      const target = await admin.from("profiles").select("id").eq("id", userId).maybeSingle();
+      if (target.error) throw target.error;
+      if (!target.data) return fail("This Meridian account could not be found.", 404);
+      const staffTarget = await admin.from("meridian_portal_staff_accounts").select("user_id").eq("user_id", userId).maybeSingle();
+      if (staffTarget.error) throw staffTarget.error;
+      if (staffTarget.data) return fail("Staff accounts must be managed in the Admin workspace.", 409);
+      await applySafetyAccountAction(a, userId, moderation, note);
+      return json(200, { ok: true });
+    }
+
+    if (action === "safety-remove-content") {
+      const a = await actor(req, ["safety"]), id = String(b.id || ""), type = String(b.type || ""), note = cleanName(b.note, 500);
+      if (!/^[0-9a-f-]{36}$/i.test(id) || !["post", "doubt"].includes(type)) return fail("Choose a valid post or doubt.");
+      if (note.length < 5) return fail("Add a short reason for removing this content.");
+      const table = type === "post" ? "posts" : "doubts";
+      const selected = type === "post"
+        ? await admin.from(table).select("id,author_id,media_url").eq("id", id).maybeSingle()
+        : await admin.from(table).select("id,author_id").eq("id", id).maybeSingle();
+      if (selected.error) throw selected.error;
+      if (!selected.data) return fail("This content has already been removed.", 404);
+      const mediaPath = type === "post" && selected.data.media_url && !/^https:\/\//i.test(selected.data.media_url) ? selected.data.media_url : null;
+      await audit(a, "community_content_removal_attempted", type, id, { authorId: selected.data.author_id, note });
+      const deleted = await admin.from(table).delete().eq("id", id).select("id").maybeSingle();
+      if (deleted.error) throw deleted.error;
+      if (!deleted.data) return fail("This content was changed before it could be removed. Refresh the feed.", 409);
+      let mediaRemoved = true;
+      if (mediaPath) { const removed = await admin.storage.from("post-media").remove([mediaPath]); mediaRemoved = !removed.error; if (removed.error) console.error("moderated post media cleanup failed", { code: removed.error.code, message: removed.error.message }); }
+      await audit(a, "community_content_removed", type, id, { authorId: selected.data.author_id, note, mediaRemoved });
+      return json(200, { ok: true, mediaRemoved });
+    }
+
     if (action === "safety-queue") {
       const a = await actor(req, ["safety"]);
       const [profiles, safety, requests, reports, achievements, guardianQueue] = await Promise.all([
@@ -219,8 +323,9 @@ Deno.serve(async req => {
       if (s.error||latest.error||prof.error) throw s.error||latest.error||prof.error;
       if (!s.data?.guardian_consent_verified_at || latest.data?.status!=="verified" || !prof.data || !["mentor","both","tutor"].includes(prof.data.role)) return fail("Guardian consent or verified school documents are no longer eligible.",409);
       await audit(a,`mentor_clearance_${decision}_attempted`,`mentor`,mentorId,{note});
-      const { error } = await admin.from("meridian_account_safety").update({ mentor_cleared_for_minors:decision==="approved", updated_at:new Date().toISOString() }).eq("user_id",mentorId);
+      const { data: updated, error } = await admin.from("meridian_account_safety").update({ mentor_cleared_for_minors:decision==="approved", updated_at:new Date().toISOString() }).eq("user_id",mentorId).select("user_id").maybeSingle();
       if (error) throw error;
+      if (!updated) return fail("This mentor’s safety record could not be found. Refresh the clearance list and try again.",404);
       await audit(a, `mentor_clearance_${decision}`, "mentor", mentorId, { note });
       return json(200,{ok:true});
     }
@@ -312,19 +417,18 @@ Deno.serve(async req => {
     if (action === "resolve-report") {
       const a=await actor(req,["safety"]), id=String(b.id||""), note=cleanName(b.note,500), moderation=String(b.moderation||"resolve");
       if(!/^[0-9a-f-]{36}$/i.test(id)) return fail("Choose a valid report.");
-      if(!["warn","suspend","ban","resolve"].includes(moderation)) return fail("Choose a valid report action.");
+      if(!["warn","suspend","block","ban","resolve"].includes(moderation)) return fail("Choose a valid report action.");
       const {data:report,error:readError}=await admin.from("reports").select("id,status").eq("id",id).maybeSingle();
       if(readError) throw readError; if(!report) return fail("Report not found.",404);
       const full=await admin.from("reports").select("reported_user_id").eq("id",id).single();if(full.error)throw full.error;
+      if(full.data.reported_user_id && moderation!=="resolve"){
+        const staffTarget=await admin.from("meridian_portal_staff_accounts").select("user_id").eq("user_id",full.data.reported_user_id).maybeSingle();
+        if(staffTarget.error)throw staffTarget.error;if(staffTarget.data)return fail("Staff accounts must be managed in the Admin workspace.",409);
+      }
       await audit(a,`report_${moderation}_attempted`,"report",id,{note});
       const {error}=await admin.from("reports").update({status:"reviewed",action_taken:moderation,reviewer_note:note,staff_reviewed_by:a.user.id}).eq("id",id);
       if(error) throw error;
-      if(full.data.reported_user_id && moderation!=="resolve"){
-        const accountStatus=moderation==="warn"?"warned":moderation==="suspend"?"suspended":"banned";
-        const {error:restrictionError}=await admin.from("meridian_user_restrictions").upsert({user_id:full.data.reported_user_id,account_status:accountStatus,suspended_until:moderation==="suspend"?new Date(Date.now()+24*60*60_000).toISOString():null,reason:note||null,updated_by:null,staff_updated_by:a.user.id,updated_at:new Date().toISOString()});if(restrictionError)throw restrictionError;
-      } else if(full.data.reported_user_id && moderation==="resolve") {
-        const {error:restrictionError}=await admin.from("meridian_user_restrictions").upsert({user_id:full.data.reported_user_id,account_status:"good_standing",suspended_until:null,reason:null,updated_by:null,staff_updated_by:a.user.id,updated_at:new Date().toISOString()});if(restrictionError)throw restrictionError;
-      }
+      if(full.data.reported_user_id && moderation!=="resolve") await applySafetyAccountAction(a,full.data.reported_user_id,moderation,note);
       await audit(a,`report_${moderation}`,"report",id,{note}); return json(200,{ok:true});
     }
 
