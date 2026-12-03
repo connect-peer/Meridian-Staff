@@ -57,14 +57,7 @@
 .staff-console-stat span{color:#c8c6be;font-size:12px}
 .staff-console-stat strong{grid-row:span 2;align-self:center;color:var(--gold);font:600 27px 'Space Grotesk',sans-serif;font-variant-numeric:tabular-nums}
 .staff-console-stat small{color:#88877f;font-size:10px;text-transform:uppercase;letter-spacing:.1em}
-.guardian-status-card{border-top:2px solid #b7a637}
-.consent-record{align-items:center}
-.consent-meta{display:grid;justify-items:end;gap:5px;text-align:right}
-.consent-state{display:inline-flex;align-items:center;gap:7px;text-transform:uppercase;font-size:10px;font-weight:700;letter-spacing:.11em}
-.consent-state:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
-.consent-state.is-confirmed{color:var(--green)}
-.consent-state.is-waiting{color:var(--gold)}
-@media(max-width:720px){.staff-console-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.staff-console-title{align-items:flex-start;flex-direction:column}.console-access{white-space:normal}.consent-record{align-items:flex-start}.consent-meta{justify-items:start;text-align:left}}
+@media(max-width:720px){.staff-console-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.staff-console-title{align-items:flex-start;flex-direction:column}.console-access{white-space:normal}}
 
 /* Compact, date-grouped staff audit trail */
 .activity-log-card{padding:0;overflow:hidden}

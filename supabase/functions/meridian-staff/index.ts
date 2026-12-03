@@ -261,15 +261,14 @@ Deno.serve(async req => {
 
     if (action === "safety-queue") {
       const a = await actor(req, ["safety"]);
-      const [profiles, safety, requests, reports, achievements, guardianQueue] = await Promise.all([
+      const [profiles, safety, requests, reports, achievements] = await Promise.all([
         admin.from("profiles").select("id,display_name,role,grade"),
         admin.from("meridian_account_safety").select("user_id,guardian_consent_verified_at,mentor_cleared_for_minors"),
         admin.from("tutor_verification_requests").select("id,user_id,status,submitted_at").order("submitted_at", { ascending: false }),
         admin.from("reports").select("id,reporter_id,reported_user_id,category,reason,details,severity,is_auto_flagged,status,created_at,reviewer_note,action_taken").order("created_at", { ascending: false }).limit(100),
         admin.from("mentor_achievements").select("id,user_id,category,title,issuer,achievement_year,public_summary,evidence_path,status,created_at").eq("status", "pending").order("created_at", { ascending: true }).limit(100),
-        admin.from("meridian_account_safety").select("user_id,guardian_consent_verified_at").order("updated_at", { ascending: false }).limit(300),
       ]);
-      for (const r of [profiles,safety,requests,reports,achievements,guardianQueue]) if (r.error) throw r.error;
+      for (const r of [profiles,safety,requests,reports,achievements]) if (r.error) throw r.error;
       const latest = new Map<string, any>();
       for (const r of requests.data || []) if (!latest.has(r.user_id)) latest.set(r.user_id, r);
       const profileById = new Map((profiles.data || []).map((p: any) => [p.id,p]));
@@ -290,11 +289,10 @@ Deno.serve(async req => {
         const files=await Promise.all(items.map(async(d:any)=>{const signed=await admin.storage.from("tutor-verification").createSignedUrl(d.storage_path,180);return {type:d.document_type,url:signed.error?null:signed.data.signedUrl};}));
         return {requestId:r.id,mentorId:r.user_id,name:p.display_name||"Learner",grade:p.grade,submittedAt:r.submitted_at,files};
       }));
-      const guardian = (guardianQueue.data||[]).map((s:any)=>({displayName:profileById.get(s.user_id)?.display_name||"Meridian member",status:s.guardian_consent_verified_at?"confirmed":"waiting",confirmedAt:s.guardian_consent_verified_at}));
       await audit(a,"safety_queues_viewed","safety_queue",undefined,{pendingMentorApplications:applications.length,clearanceQueue:clearance.length});
       const achievementReviews=await Promise.all((achievements.data||[]).map(async(x:any)=>{const signed=await admin.storage.from("mentor-achievements").createSignedUrl(x.evidence_path,180);const {evidence_path,...safe}=x;return {...safe,evidenceUrl:signed.error?null:signed.data.signedUrl,mentorName:profileById.get(x.user_id)?.display_name||"Mentor"};}));
       const safeReports=(reports.data||[]).map((x:any)=>{const {reporter_id,reported_user_id,...safe}=x;return {...safe,reporterName:profileById.get(reporter_id)?.display_name||"Meridian member",reportedName:reported_user_id?(profileById.get(reported_user_id)?.display_name||"Meridian member"):"Content report"};});
-      return json(200, { clearance, applications, guardian, reports:safeReports, achievements:achievementReviews });
+      return json(200, { clearance, applications, reports:safeReports, achievements:achievementReviews });
     }
 
     if(action==="review-mentor-application"){
