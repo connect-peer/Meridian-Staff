@@ -435,9 +435,9 @@ Deno.serve(async req => {
     const detail = e && typeof e === "object" ? e as { message?: unknown; code?: unknown } : undefined;
     console.error("meridian-staff request failed", {
       code: typeof detail?.code === "string" ? detail.code : undefined,
-      message: e instanceof Error ? e.message : typeof detail?.message === "string" ? detail.message : "Unknown error",
+      errorType: e instanceof Error ? e.name : "UnknownError",
     });
-    return fail("Meridian could not complete that request.", 400);
+    return fail("Meridian could not complete that request.", 500);
   }
 });
 
