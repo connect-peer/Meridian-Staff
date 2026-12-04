@@ -201,6 +201,79 @@ Deno.serve(async req => {
       return json(200, { people: people.map((p: any) => { const restriction: any = byUser.get(p.id); return { userId: p.id, username: p.username, displayName: p.display_name, role: p.role, accountStatus: restriction?.account_status || "good_standing", suspendedUntil: restriction?.suspended_until || null, restrictionReason: restriction?.reason || null }; }) });
     }
 
+    if (action === "safety-member-file") {
+      const a = await actor(req, ["safety"]), userId = String(b.userId || "");
+      if (!/^[0-9a-f-]{36}$/i.test(userId)) return fail("Choose a valid Meridian member.");
+      const [profile, mentorProfile, reports, blocks, restriction] = await Promise.all([
+        admin.from("profiles").select("id,username,display_name,role,grade,avatar_url,profile_banner_url").eq("id", userId).maybeSingle(),
+        admin.from("tutor_profiles").select("headline,subjects,guidance_strengths,guidance_goals,guidance_exams,guidance_languages,board,city_tier,study_style,advises_best,advises_not,lessons_learned").eq("user_id", userId).maybeSingle(),
+        admin.from("reports").select("id,reporter_id,reported_user_id,category,reason,details,status,created_at").or(`reporter_id.eq.${userId},reported_user_id.eq.${userId}`).order("created_at", { ascending: false }).limit(50),
+        admin.from("meridian_user_blocks").select("blocker_id,blocked_id,created_at").or(`blocker_id.eq.${userId},blocked_id.eq.${userId}`).order("created_at", { ascending: false }).limit(50),
+        admin.from("meridian_user_restrictions").select("account_status,suspended_until,reason,updated_at").eq("user_id", userId).maybeSingle(),
+      ]);
+      for (const result of [profile, mentorProfile, reports, blocks, restriction]) if (result.error) throw result.error;
+      if (!profile.data) return fail("This Meridian member could not be found.", 404);
+      const counterpartIds = [...new Set([
+        ...(reports.data || []).flatMap((r: any) => [r.reporter_id, r.reported_user_id]),
+        ...(blocks.data || []).flatMap((r: any) => [r.blocker_id, r.blocked_id]),
+      ].filter((id: string) => id && id !== userId))];
+      const counterparts = counterpartIds.length ? await admin.from("profiles").select("id,username,display_name,role").in("id", counterpartIds) : { data: [], error: null };
+      if (counterparts.error) throw counterparts.error;
+      const names = new Map((counterparts.data || []).map((p: any) => [p.id, p]));
+      const events = [
+        ...(reports.data || []).map((r: any) => {
+          const counterpartId = r.reporter_id === userId ? r.reported_user_id : r.reporter_id;
+          const counterpart: any = counterpartId ? names.get(counterpartId) : null;
+          return { type: "report", id: r.id, memberId: userId, counterpartId: counterpartId || null, counterpartName: counterpart?.display_name || counterpart?.username || null, counterpartUsername: counterpart?.username || null, category: r.category, reason: r.reason, details: r.details, status: r.status, createdAt: r.created_at };
+        }),
+        ...(blocks.data || []).map((r: any) => {
+          const counterpartId = r.blocker_id === userId ? r.blocked_id : r.blocker_id;
+          const counterpart: any = names.get(counterpartId);
+          return { type: "block", id: `${r.blocker_id}:${r.blocked_id}`, memberId: userId, counterpartId, counterpartName: counterpart?.display_name || counterpart?.username || "Meridian member", counterpartUsername: counterpart?.username || null, direction: r.blocker_id === userId ? "Blocked by this member" : "Blocked this member", createdAt: r.created_at };
+        }),
+      ].sort((x: any, y: any) => Date.parse(y.createdAt) - Date.parse(x.createdAt));
+      await audit(a, "safety_member_file_viewed", "member", userId, { relatedReports: (reports.data || []).length, relatedBlocks: (blocks.data || []).length });
+      return json(200, { profile: profile.data, mentorProfile: mentorProfile.data, restriction: restriction.data, events });
+    }
+
+    if (action === "safety-review-chat") {
+      const a = await actor(req, ["safety"]), memberId = String(b.memberId || ""), counterpartId = String(b.counterpartId || ""), triggerType = String(b.triggerType || ""), triggerId = String(b.triggerId || ""), note = cleanName(b.note, 500);
+      if (!/^[0-9a-f-]{36}$/i.test(memberId) || !/^[0-9a-f-]{36}$/i.test(counterpartId) || memberId === counterpartId || !["report", "block"].includes(triggerType) || note.length < 5) return fail("Choose a valid report or block and add a review reason.");
+      let validTrigger = false, verifiedTriggerId = triggerId;
+      if (triggerType === "report" && /^[0-9a-f-]{36}$/i.test(triggerId)) {
+        const report = await admin.from("reports").select("id,reporter_id,reported_user_id").eq("id", triggerId).maybeSingle();
+        if (report.error) throw report.error;
+        validTrigger = !!report.data && ((report.data.reporter_id === memberId && report.data.reported_user_id === counterpartId) || (report.data.reporter_id === counterpartId && report.data.reported_user_id === memberId));
+      } else if (triggerType === "block") {
+        const block = await admin.from("meridian_user_blocks").select("blocker_id,blocked_id").or(`and(blocker_id.eq.${memberId},blocked_id.eq.${counterpartId}),and(blocker_id.eq.${counterpartId},blocked_id.eq.${memberId})`).limit(1).maybeSingle();
+        if (block.error) throw block.error;
+        validTrigger = !!block.data;
+        if (block.data) verifiedTriggerId = `${block.data.blocker_id}:${block.data.blocked_id}`;
+      }
+      if (!validTrigger) return fail("Chat review is available only for a real report or block between these members.", 403);
+      const sessions = await admin.from("peer_sessions").select("id,learner_id,mentor_id,starts_at,ends_at,status").or(`and(learner_id.eq.${memberId},mentor_id.eq.${counterpartId}),and(learner_id.eq.${counterpartId},mentor_id.eq.${memberId})`).order("starts_at", { ascending: false }).limit(10);
+      if (sessions.error) throw sessions.error;
+      await audit(a, "safety_chat_evidence_viewed", "member_pair", `${memberId}:${counterpartId}`, { triggerType, triggerId: verifiedTriggerId, reason: note, sessions: (sessions.data || []).length });
+      const sessionIds = (sessions.data || []).map((s: any) => s.id);
+      const messages = sessionIds.length ? await admin.from("peer_session_messages").select("id,session_id,sender_id,content,attachment_path,attachment_name,attachment_type,created_at").in("session_id", sessionIds).order("created_at", { ascending: false }).limit(200) : { data: [], error: null };
+      if (messages.error) throw messages.error;
+      const senderIds = [...new Set((messages.data || []).map((m: any) => m.sender_id))];
+      const senders = senderIds.length ? await admin.from("profiles").select("id,display_name,username").in("id", senderIds) : { data: [], error: null };
+      if (senders.error) throw senders.error;
+      const senderNames = new Map((senders.data || []).map((p: any) => [p.id, p]));
+      const sessionDates = new Map((sessions.data || []).map((s: any) => [s.id, s.starts_at]));
+      const evidence = await Promise.all((messages.data || []).map(async (m: any) => {
+        let attachmentUrl = null;
+        if (m.attachment_path) {
+          const signed = await admin.storage.from("session-chat-files").createSignedUrl(m.attachment_path, 300);
+          if (!signed.error) attachmentUrl = signed.data.signedUrl;
+        }
+        const sender: any = senderNames.get(m.sender_id) || {};
+        return { id: m.id, sessionId: m.session_id, sessionStartsAt: sessionDates.get(m.session_id) || null, senderId: m.sender_id, senderName: sender.display_name || sender.username || "Meridian member", content: m.content, attachmentName: m.attachment_name, attachmentType: m.attachment_type, attachmentUrl, createdAt: m.created_at };
+      }));
+      return json(200, { sessions: sessions.data || [], messages: evidence.reverse(), limited: (messages.data || []).length >= 200 });
+    }
+
     if (action === "safety-content-feed") {
       const a = await actor(req, ["safety"]);
       const [posts, doubts] = await Promise.all([
@@ -291,7 +364,7 @@ Deno.serve(async req => {
       }));
       await audit(a,"safety_queues_viewed","safety_queue",undefined,{pendingMentorApplications:applications.length,clearanceQueue:clearance.length});
       const achievementReviews=await Promise.all((achievements.data||[]).map(async(x:any)=>{const signed=await admin.storage.from("mentor-achievements").createSignedUrl(x.evidence_path,180);const {evidence_path,...safe}=x;return {...safe,evidenceUrl:signed.error?null:signed.data.signedUrl,mentorName:profileById.get(x.user_id)?.display_name||"Mentor"};}));
-      const safeReports=(reports.data||[]).map((x:any)=>{const {reporter_id,reported_user_id,...safe}=x;return {...safe,reporterName:profileById.get(reporter_id)?.display_name||"Meridian member",reportedName:reported_user_id?(profileById.get(reported_user_id)?.display_name||"Meridian member"):"Content report"};});
+      const safeReports=(reports.data||[]).map((x:any)=>{const {reporter_id,reported_user_id,...safe}=x;return {...safe,reporterId:reporter_id,reportedUserId:reported_user_id,reporterName:profileById.get(reporter_id)?.display_name||"Meridian member",reportedName:reported_user_id?(profileById.get(reported_user_id)?.display_name||"Meridian member"):"Content report"};});
       return json(200, { clearance, applications, reports:safeReports, achievements:achievementReviews });
     }
 
