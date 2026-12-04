@@ -27,6 +27,12 @@ Staff records have no profile linkage to a learner or mentor. Each protected Edg
 
 The first Admin's staff identity is created from an invitation and has no learner/mentor profile. Do not manually insert a profile role to grant staff access. Admin can later invite one person to several roles and can revoke roles or suspend accounts. The only active Admin cannot remove their own last Admin grant or be suspended.
 
+## Automated releases
+
+GitHub Actions runs semantic-release on pushes to `main`. It creates a `vMAJOR.MINOR.PATCH` Git tag and a GitHub Release with generated notes when commits follow Conventional Commit style. It does not publish an npm package or deploy the GitHub Pages site. `feat:` creates a minor release, `fix:` or `perf:` creates a patch release, and a `BREAKING CHANGE:` footer creates a major release. Other commit types, such as `docs:` and `chore:`, do not release by themselves.
+
+Examples: `feat: add safety member profiles`, `fix: prevent duplicate invitations`, and `feat!: change staff sign-in` (include a `BREAKING CHANGE:` footer for major changes).
+
 ## Recovery
 
 An Admin starts passkey recovery for an active staff account. That suspends the staff session and emails a 10-minute, one-use code to its saved recovery email. The staff member enters their username, recovery email, and code on this site, then registers a new passkey. Lost access to that email requires a separately verified, owner-assisted process; do not bypass the passkey check or change the staff row by hand.
