@@ -1,7 +1,6 @@
 (() => {
   const cfg = window.MERIDIAN_STAFF_CONFIG;
-  // Staff access must begin with a passkey ceremony on every fresh page load.
-  // Keep Supabase sessions in memory only; never restore one from browser storage.
+  // Keep Supabase sessions in memory only; each fresh page load asks staff to sign in again.
   const supabase = window.supabase.createClient(cfg.supabaseUrl, cfg.publishableKey, { auth: { experimental: { passkey: true }, persistSession: false } });
   const $ = (s) => document.querySelector(s), esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
   let current = null, setupChallenge = null, pendingActionResolve = null;
@@ -44,15 +43,31 @@
     const f = new FormData($("#setup-form")); const result = await api("send-setup-code", { inviteCode:f.get("invite"), username:f.get("username"), displayName:f.get("displayName"), email:f.get("email") });
     setupChallenge = result.challengeId; $("#verify-form").hidden = false; message("#login-message", result.message);
   }));
+  $("#email-signin-start").addEventListener("submit", async event => {
+    event.preventDefault(); const form=event.currentTarget, button=form.querySelector("button[type=submit]"), fields=new FormData(form), status=$("#email-signin-message");
+    button.disabled=true; status.textContent="Requesting a one-time sign-in code…";
+    try {
+      const username=String(fields.get("username")||"").trim(), email=String(fields.get("email")||"").trim();
+      const result=await api("send-staff-email-signin-code",{username,email});
+      $("#email-signin-verify [name=username]").value=username; $("#email-signin-verify [name=email]").value=email; $("#email-signin-verify").hidden=false;
+      status.textContent=result.message||"If those details match an active staff account, a one-time code was sent.";
+    } catch(error) { status.textContent=error.message||"Meridian could not send a sign-in code."; }
+    finally { button.disabled=false; }
+  });
+  $("#email-signin-verify").addEventListener("submit", async event => {
+    event.preventDefault(); const form=event.currentTarget, button=form.querySelector("button[type=submit]"), fields=new FormData(form), status=$("#email-signin-message");
+    button.disabled=true; status.textContent="Checking your code…";
+    try {
+      const result=await api("complete-staff-email-signin",{username:fields.get("username"),email:fields.get("email"),code:fields.get("code")});
+      const {error}=await supabase.auth.setSession({access_token:result.session.access_token,refresh_token:result.session.refresh_token});if(error)throw error;
+      const profile=await api("me"); if(profile.setupPending)throw new Error("Finish staff setup before signing in."); showWorkspace(profile);
+    } catch(error) { status.textContent=error.message||"That code could not be used. Request a new one and try again."; }
+    finally { button.disabled=false; }
+  });
   $("#verify-form").addEventListener("submit", busy($("#verify-form button"), async () => {
     const f = new FormData($("#verify-form")); const result = await api("complete-setup", { challengeId:setupChallenge, code:f.get("code") });
     const { error } = await supabase.auth.setSession({ access_token:result.session.access_token, refresh_token:result.session.refresh_token }); if (error) throw error;
     $("#verify-form").hidden = true; $("#register-passkey").hidden = false; message("#login-message", result.message);
-  }));
-  $("#recovery-form").addEventListener("submit", busy($("#recovery-form button"), async () => {
-    const f=new FormData($("#recovery-form")), result=await api("complete-recovery",{username:f.get("username"),email:f.get("email"),code:f.get("code")});
-    const {error}=await supabase.auth.setSession({access_token:result.session.access_token,refresh_token:result.session.refresh_token});if(error)throw error;
-    $("#register-passkey").hidden=false;message("#login-message",result.message);
   }));
   $("#register-passkey").addEventListener("click", busy($("#register-passkey"), async () => {
     const { error } = await supabase.auth.registerPasskey(); if (error) throw error; await api("activate"); const p = await api("me"); showWorkspace(p);
@@ -62,6 +77,35 @@
     $("#bootstrap-result").innerHTML = `Copy this one-time invitation code now:<br><code>${esc(result.invitationCode)}</code><br>Expires ${new Date(result.expiresAt).toLocaleString()}.`; $("#setup-form [name=invite]").value = result.invitationCode; $("#bootstrap-form [name=secret]").value = "";
   }));
   $("#sign-out").addEventListener("click", async () => { await supabase.auth.signOut(); current = null; $("#workspace").hidden = true; $("#account").hidden = true; $("#nav").hidden = true; $("#login-panel").hidden = false; });
+  async function refreshPasskeyList() {
+    const list = $("#passkey-list"), status = $("#passkey-message"); list.innerHTML = '<div class="empty">Loading your passkeys…</div>'; status.textContent = "";
+    try {
+      const { data, error } = await supabase.auth.passkey.list(); if (error) throw error;
+      const passkeys = Array.isArray(data) ? data : [];
+      list.innerHTML = passkeys.length ? passkeys.map((key,index) => `<div class="passkey-row"><div><strong>${esc(key.friendly_name || `Passkey ${index+1}`)}</strong><small>Added ${key.created_at ? new Date(key.created_at).toLocaleString() : "date unavailable"}${key.last_used_at ? ` · Last used ${new Date(key.last_used_at).toLocaleString()}` : ""}</small></div><div class="actions"><button type="button" data-rename-passkey="${esc(key.id)}" data-passkey-name="${esc(key.friendly_name || `Passkey ${index+1}`)}">Rename</button><button type="button" class="reject" data-remove-passkey="${esc(key.id)}" data-passkey-name="${esc(key.friendly_name || `Passkey ${index+1}`)}" ${passkeys.length<2?"disabled title=\"Keep at least one passkey on your account\"":""}>Remove</button></div></div>`).join("") : empty("No passkeys are registered to this account.");
+      list.querySelectorAll("[data-rename-passkey]").forEach(button => button.onclick = async () => {
+        const name = await askStaffAction({title:"Name this passkey",message:`Give “${button.dataset.passkeyName}” a label you’ll recognize, such as “Phone” or “Laptop”.`,confirmLabel:"Save name",noteLabel:"Passkey name (required)",noteValue:button.dataset.passkeyName});
+        if (!name?.note) return;
+        try { const { error } = await supabase.auth.passkey.update({passkeyId:button.dataset.renamePasskey,friendlyName:name.note.slice(0,120)}); if(error)throw error; await refreshPasskeyList(); }
+        catch(error){status.textContent=error.message||"Could not rename this passkey.";}
+      });
+      list.querySelectorAll("[data-remove-passkey]").forEach(button => button.onclick = async () => {
+        const confirmation = await askStaffAction({title:"Remove this passkey?",message:`Remove “${button.dataset.passkeyName}” from your staff account? You will no longer be able to sign in with it.`,confirmLabel:"Remove passkey",danger:true});
+        if(!confirmation)return;
+        try { const {error}=await supabase.auth.passkey.delete({passkeyId:button.dataset.removePasskey});if(error)throw error;await refreshPasskeyList(); }
+        catch(error){status.textContent=error.message||"Could not remove this passkey.";}
+      });
+    } catch(error) { list.innerHTML=empty(error.message||"Could not load passkeys."); }
+  }
+  $("#manage-passkeys").addEventListener("click", async () => { $("#passkeyDialog").showModal(); await refreshPasskeyList(); });
+  $("#close-passkey-dialog").addEventListener("click", () => $("#passkeyDialog").close());
+  $("#passkeyDialog").addEventListener("click", event => { if(event.target===$("#passkeyDialog"))$("#passkeyDialog").close(); });
+  $("#add-passkey-here").addEventListener("click", async () => {
+    const button=$("#add-passkey-here"),status=$("#passkey-message");button.disabled=true;status.textContent="Follow your browser’s prompt to save a passkey on this device…";
+    try { const {error}=await supabase.auth.registerPasskey();if(error)throw error;await refreshPasskeyList();status.textContent="Passkey added. Keep your other passkeys until you have confirmed this one works."; }
+    catch(error){status.textContent=error.message||"Could not register a passkey on this device.";}
+    finally{button.disabled=false;}
+  });
 
   const card = (title, body, wide=false) => `<section class="card${wide?" wide-card":""}"><h2>${title}</h2>${body}</section>`;
   const empty = text => `<div class="empty">${esc(text)}</div>`;
@@ -103,14 +147,16 @@
     let feed = { items: [], error: "" };
     try { feed = await api("safety-content-feed"); } catch (e) { feed.error = e.message || "Community content could not be loaded."; }
     const clear = d.clearance.length ? d.clearance.map(x => `<div class="row"><div><strong>${esc(x.displayName||"Mentor")}</strong><small>Grade ${esc(x.grade||"—")} · Guardian consent confirmed · School ID and fee receipt verified</small></div><div class="actions"><button class="approve" data-clear="${esc(x.mentorId)}" data-decision="approved">Approve clearance</button><button class="reject" data-clear="${esc(x.mentorId)}" data-decision="rejected">Reject</button></div></div>`).join("") : empty("No eligible mentors are waiting for clearance.");
+    const guardianRows=d.guardianConsent||[];
+    const guardianConsent=guardianRows.length?`<p>Use this only after a Safety reviewer has directly verified the parent or guardian’s explicit approval. This records the decision for Meridian; it does not contact the guardian. The reviewer and verification reference are saved in the audit trail.</p>`+guardianRows.map(x=>`<div class="row guardian-consent-row"><div><strong>${esc(x.displayName||"Meridian member")}</strong><small>${esc(x.memberType)}${x.grade?` · Class ${esc(x.grade)}`:""} · ${x.hasGuardianDetails?"Guardian details are on file":"Guardian details are missing"}</small></div><div class="guardian-consent-actions"><label>How was approval verified?<select data-guardian-method="${esc(x.userId)}" ${x.hasGuardianDetails?"":"disabled"}>${x.contactType==="phone"?'<option value="phone_call">Call to guardian contact on file</option>':x.contactType==="email"?'<option value="email_reply">Reply to guardian email on file</option>':'<option value="in_person">In-person confirmation</option>'}${x.contactType==="other"?"":'<option value="in_person">In-person confirmation</option>'}<option value="other_documented">Other documented confirmation</option></select></label><button class="approve" type="button" data-guardian-confirm="${esc(x.userId)}" ${x.hasGuardianDetails?"":"disabled"}>Record confirmed consent</button></div>${x.hasGuardianDetails?'<small class="muted guardian-consent-hint">Next, enter a non-sensitive verification or support-case reference. Do not include guardian contact details.</small>':'<small class="muted guardian-consent-hint">Ask the account holder to add guardian details before recording consent.</small>'}</div>`).join(""):empty("No learners or mentors are waiting for guardian confirmation.");
     const reports = d.reports.length ? d.reports.map(x => `<div class="row${x.reporterId&&x.reportedUserId?" safety-report-row":""}" ${x.reporterId&&x.reportedUserId?"data-chat-review-panel":""}><div><strong>${esc(x.category||x.reason||"Safety report")} · ${esc(x.severity||"normal")}${x.is_auto_flagged?" · Auto-flagged":""}</strong><small>About ${esc(x.reportedName)} · From ${esc(x.reporterName)}</small><small>Status: ${esc(x.status)} · ${new Date(x.created_at).toLocaleString()}</small>${x.details?`<small>${esc(x.details)}</small>`:""}</div><div class="actions">${x.reporterId&&x.reportedUserId?`<button type="button" data-review-chat data-trigger-type="report" data-trigger-id="${esc(x.id)}" data-member-id="${esc(x.reporterId)}" data-counterpart-id="${esc(x.reportedUserId)}" data-evidence-key="${esc(x.id)}">Review related chat</button>`:""}${x.status==="reviewed"?"<span class=muted>Reviewed</span>":`<button data-report="${esc(x.id)}" data-action="warn">Warn</button><button data-report="${esc(x.id)}" data-action="suspend">Suspend 24h</button><button data-report="${esc(x.id)}" data-action="block">Block until reviewed</button><button class="reject" data-report="${esc(x.id)}" data-action="ban">Ban</button><button class="approve" data-report="${esc(x.id)}" data-action="resolve">Resolve</button>`}</div>${x.reporterId&&x.reportedUserId?`<div class="safety-chat-evidence" data-chat-evidence-for="${esc(x.id)}"></div>`:""}</div>`).join("") : empty("No reports to review.");
     const ach = d.achievements.length ? d.achievements.map(x => `<div class="row"><div><strong>${esc(x.title)} · ${esc(x.mentorName)}</strong><small>${esc(x.category)}${x.issuer?` · ${esc(x.issuer)}`:""} · Submitted ${new Date(x.created_at).toLocaleDateString()}</small><small>${esc(x.public_summary)}</small>${x.evidenceUrl?`<a class="button" href="${esc(x.evidenceUrl)}" target="_blank" rel="noopener">Open private evidence</a>`:`<small class="muted">Evidence preview unavailable</small>`}</div><div class="actions"><button class="approve" data-ach="${esc(x.id)}" data-decision="approved">Approve</button><button class="reject" data-ach="${esc(x.id)}" data-decision="rejected">Reject</button></div></div>`).join("") : empty("No achievement submissions are waiting.");
     const applications=d.applications.length?d.applications.map(x=>`<div class="row application"><div><strong>${esc(x.name)} · Class ${esc(x.grade||"—")}</strong><small>Submitted ${new Date(x.submittedAt).toLocaleString()}</small><div class="actions">${x.files.map(f=>f.url?`<a class="button" href="${esc(f.url)}" target="_blank" rel="noopener">Open ${f.type==="school_id"?"school ID":"fee receipt"}</a>`:`<span class="muted">${esc(f.type)} preview unavailable</span>`).join("")||"No documents attached"}</div><label>Private reviewer note<input data-note="${esc(x.requestId)}" maxlength="500" placeholder="Optional"></label></div><div class="actions"><button class="approve" data-application="${esc(x.requestId)}" data-decision="verified">Verify</button><button class="reject" data-application="${esc(x.requestId)}" data-decision="rejected">Reject</button></div></div>`).join(""):empty("No mentor applications are waiting for review.");
     const peopleSearch=`<p>Search by name or username. Private guardian and verification details are not shown here.</p><form id="safetyPeopleSearch" class="safety-search-form"><label>Person<input name="query" maxlength="60" autocomplete="off" placeholder="Name or username"></label><button class="button primary" type="submit">Search</button></form><div id="safetyPeopleResults" class="safety-results">Search to find a Meridian account.</div>`;
     const contentItems=feed.items||[];
     const contentFeed=feed.error?`<div class="empty">${esc(feed.error)} Run the latest Safety moderation SQL migration if this feature has not been enabled yet.</div>`:contentItems.length?`<div class="moderation-feed-tools"><label>Show<select id="safetyContentType"><option value="all">Posts and doubts</option><option value="post">Posts only</option><option value="doubt">Doubts only</option></select></label><label>Filter visible content<input id="safetyContentSearch" type="search" placeholder="Search text or author"></label></div><div class="moderation-feed-list" id="safetyContentList">${contentItems.map(x=>`<article class="moderation-item" data-content-type="${esc(x.type)}" data-search="${esc([x.author,x.username,x.subject,x.text].filter(Boolean).join(" ").toLowerCase())}"><div class="moderation-item-head"><span class="badge">${x.type==="post"?"Community post":"Doubt"}</span><strong>${esc(x.author)}</strong>${x.username?`<small>@${esc(x.username)}</small>`:""}<time>${new Date(x.createdAt).toLocaleString("en-IN")}</time></div>${x.subject?`<strong class="moderation-subject">${esc(x.subject)}</strong>`:""}<p class="moderation-content-text">${esc(x.text||"")}</p>${x.mediaUrl?(x.mediaType==="video"?`<video class="moderation-media" src="${esc(x.mediaUrl)}" controls preload="metadata"></video>`:`<img class="moderation-media" src="${esc(x.mediaUrl)}" alt="Post attachment">`):""}<div class="actions"><button class="reject" data-remove-content="${esc(x.id)}" data-content-kind="${esc(x.type)}">Remove ${x.type==="post"?"post":"doubt"}</button></div></article>`).join("")}</div>`:empty("No recent posts or doubts to review.");
-    root.innerHTML = card("Find people",peopleSearch,true)+card("Community posts and doubts",contentFeed,true)+card("Mentor applications",applications,true)+card("Mentor clearance",clear,true)+card("Safety reports",reports,true)+card("Achievement reviews",ach,true);
-    const queueStats=[ ["Mentor applications",d.applications.length], ["Mentor clearance",d.clearance.length], ["Open reports",d.reports.filter(x=>x.status!=="reviewed").length], ["Achievement reviews",d.achievements.length] ];
+    root.innerHTML = card("Find people",peopleSearch,true)+card("Community posts and doubts",contentFeed,true)+card("Mentor applications",applications,true)+card("Guardian consent",guardianConsent,true)+card("Mentor clearance",clear,true)+card("Safety reports",reports,true)+card("Achievement reviews",ach,true);
+    const queueStats=[ ["Mentor applications",d.applications.length], ["Guardian confirmations",guardianRows.length], ["Mentor clearance",d.clearance.length], ["Open reports",d.reports.filter(x=>x.status!=="reviewed").length], ["Achievement reviews",d.achievements.length] ];
     root.insertAdjacentHTML("afterbegin",staffAreaHeader("TRUST & SAFETY / REVIEW DESK","Safety operations","Private review workspace. Guardian contact details remain hidden.","Safety reviewer access",queueStats.map(([label,count])=>[label,numberFormat.format(count),"awaiting review"])));
     bindChatReview(root);
     const safetyTabs=[
@@ -118,6 +164,7 @@
       ["find-people","People",null],
       ["community-posts-and-doubts","Posts & doubts",contentItems.length],
       ["mentor-applications","Applications",d.applications.length],
+      ["guardian-consent","Guardian consent",guardianRows.length],
       ["mentor-clearance","Clearance",d.clearance.length],
       ["achievement-reviews","Achievements",d.achievements.length],
     ];
@@ -128,6 +175,14 @@
     const safetyTabButtons=[...tabNav.querySelectorAll("[data-safety-tab]")];
     function selectSafetyTab(key,focus=false){safetyTabButtons.forEach(button=>{const selected=button.dataset.safetyTab===key;button.setAttribute("aria-selected",String(selected));button.tabIndex=selected?0:-1;if(selected&&focus)button.focus();});root.querySelectorAll("[data-safety-panel]").forEach(panel=>{panel.hidden=panel.dataset.safetyPanel!==key;});}
     safetyTabButtons.forEach((button,index)=>{button.addEventListener("click",()=>selectSafetyTab(button.dataset.safetyTab));button.addEventListener("keydown",event=>{let next=index;if(event.key==="ArrowRight")next=(index+1)%safetyTabButtons.length;else if(event.key==="ArrowLeft")next=(index+safetyTabButtons.length-1)%safetyTabButtons.length;else if(event.key==="Home")next=0;else if(event.key==="End")next=safetyTabButtons.length-1;else return;event.preventDefault();selectSafetyTab(safetyTabButtons[next].dataset.safetyTab,true);});});
+    root.querySelectorAll("[data-guardian-confirm]").forEach(button=>button.onclick=async()=>{
+      const userId=button.dataset.guardianConfirm,method=root.querySelector(`[data-guardian-method="${CSS.escape(userId)}"]`)?.value||"",confirmation=await askStaffAction({title:"Record guardian consent",message:"Only continue after you have directly verified that this learner’s or mentor’s parent or guardian explicitly approved. This records consent for Meridian; it does not contact the guardian. Add a non-sensitive verification or support-case reference for the audit trail.",confirmLabel:"Record verified consent",noteLabel:"Verification reference (required; no contact details)"});
+      if(!confirmation)return;
+      if(confirmation.note.trim().length<5){showStaffNotice(root,"Add a short verification reference before recording consent.",true);return;}
+      button.disabled=true;
+      try{await api("safety-confirm-guardian-consent",{userId,method,note:confirmation.note,guardianApproved:true});await loadArea("safety");showStaffNotice(root,"Guardian consent confirmation was recorded and audited.");}
+      catch(error){showStaffNotice(root,error.message,true);button.disabled=false;}
+    });
     const searchForm=root.querySelector("#safetyPeopleSearch");
     if(searchForm)searchForm.onsubmit=async e=>{
       e.preventDefault();const query=new FormData(searchForm).get("query"),result=root.querySelector("#safetyPeopleResults");

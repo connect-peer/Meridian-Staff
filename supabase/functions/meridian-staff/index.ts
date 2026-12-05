@@ -22,9 +22,16 @@ async function sendSetupEmail(to: string, code: string) {
   if (!res.ok) throw new Error("Meridian could not send the setup email. Check the Brevo sender and API key settings.");
 }
 
+async function sendStaffSigninCode(to: string, code: string) {
+  const key = Deno.env.get("BREVO_API_KEY"), sender = Deno.env.get("MERIDIAN_BREVO_SENDER_EMAIL");
+  if (!key || !sender) throw new Error("Staff email setup is not configured. Ask the Meridian admin to finish setup.");
+  const res = await fetch("https://api.brevo.com/v3/smtp/email", { method: "POST", headers: { "api-key": key, "Content-Type": "application/json", accept: "application/json" }, body: JSON.stringify({ sender: { name: "Meridian", email: sender }, to: [{ email: to }], subject: "Your Meridian staff sign-in code", htmlContent: `<div style="font-family:Arial,sans-serif;background:#0b0b0c;color:#f4f1e8;padding:32px"><h1>MERIDIAN</h1><p>Use this one-time code to sign in to Meridian Staff:</p><p style="font-size:32px;font-weight:bold;letter-spacing:8px;color:#ffe84d">${code}</p><p>Enter it only on the Meridian Staff website. This code can be used once and expires based on Meridian’s sign-in settings.</p><p>If you did not request this, ignore this email. Your account remains protected by your existing sign-in methods.</p></div>` }) });
+  if (!res.ok) throw new Error("Meridian could not send the sign-in code. Check the Brevo sender and API key settings.");
+}
+
 async function actor(req: Request, roles: string[] = [], allowPending = false) {
   const auth = req.headers.get("Authorization") || "";
-  if (!auth.startsWith("Bearer ")) throw new Error("Sign in with a staff passkey first.");
+  if (!auth.startsWith("Bearer ")) throw new Error("Sign in to Meridian Staff first.");
   const token = auth.slice(7), userClient = createClient(URL, ANON, { global: { headers: { Authorization: auth } }, auth: { persistSession: false, autoRefreshToken: false } });
   const { data: authData, error: authError } = await userClient.auth.getUser(token);
   if (authError || !authData.user) throw new Error("Your sign-in expired. Sign in again.");
@@ -78,6 +85,42 @@ Deno.serve(async req => {
   if (req.headers.get("Origin") && req.headers.get("Origin") !== origin) return fail("This Meridian staff site is not allowed.", 403);
   try {
     const b = await req.json(), action = String(b.action || "");
+
+    if (action === "send-staff-email-signin-code") {
+      const username = cleanName(b.username, 40).toLowerCase(), email = cleanEmail(b.email);
+      const generic = { ok: true, message: "If those details match an active staff account, a one-time code was sent to its saved recovery email." };
+      if (!/^[a-z0-9._-]{3,40}$/.test(username) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return json(200, generic);
+      const { data: target, error: targetError } = await admin.from("meridian_portal_staff_accounts").select("user_id,username,recovery_email,internal_email,status").eq("username_normalized", username).eq("recovery_email", email).maybeSingle();
+      if (targetError) throw targetError;
+      if (!target || target.status !== "active") return json(200, generic);
+      const { data: recent, error: recentError } = await admin.from("meridian_portal_staff_audit_log").select("created_at").eq("action", "staff_email_signin_code_attempted").eq("target_id", target.user_id).gte("created_at", new Date(Date.now() - 15 * 60_000).toISOString()).order("created_at", { ascending: false }).limit(3);
+      if (recentError) throw recentError;
+      if ((recent || []).length >= 3 || (recent || []).some((row: { created_at: string }) => Date.now() - Date.parse(row.created_at) < 60_000)) return json(200, generic);
+      const { error: auditError } = await admin.from("meridian_portal_staff_audit_log").insert({ actor_user_id: null, actor_username: "system", action: "staff_email_signin_code_attempted", target_type: "staff_account", target_id: target.user_id, details: { method: "recovery_email_code" } });
+      if (auditError) throw auditError;
+      const { data: generated, error: linkError } = await admin.auth.admin.generateLink({ type: "magiclink", email: target.internal_email });
+      if (linkError) throw linkError;
+      const code = String(generated?.properties?.email_otp || "");
+      if (!/^\d{6}$/.test(code)) throw new Error("Meridian could not create the one-time sign-in code.");
+      await sendStaffSigninCode(target.recovery_email, code);
+      const { error: sentAuditError } = await admin.from("meridian_portal_staff_audit_log").insert({ actor_user_id: null, actor_username: "system", action: "staff_email_signin_code_sent", target_type: "staff_account", target_id: target.user_id, details: { method: "recovery_email_code" } });
+      if (sentAuditError) throw sentAuditError;
+      return json(200, generic);
+    }
+
+    if (action === "complete-staff-email-signin") {
+      const username = cleanName(b.username, 40).toLowerCase(), email = cleanEmail(b.email), code = String(b.code || "").trim();
+      if (!/^[a-z0-9._-]{3,40}$/.test(username) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\d{6}$/.test(code)) return fail("Enter your staff username, recovery email, and six-digit code.");
+      const { data: target, error: targetError } = await admin.from("meridian_portal_staff_accounts").select("user_id,username,recovery_email,internal_email,status").eq("username_normalized", username).eq("recovery_email", email).maybeSingle();
+      if (targetError) throw targetError;
+      if (!target || target.status !== "active") return fail("That code is invalid or expired. Request a new one.", 401);
+      const sessionClient = createClient(URL, ANON, { auth: { persistSession: false, autoRefreshToken: false } });
+      const { data: signed, error: verifyError } = await sessionClient.auth.verifyOtp({ email: target.internal_email, token: code, type: "magiclink" });
+      if (verifyError || !signed.user || !signed.session || signed.user.id !== target.user_id) return fail("That code is invalid or expired. Request a new one.", 401);
+      const { error: auditError } = await admin.from("meridian_portal_staff_audit_log").insert({ actor_user_id: null, actor_username: "system", action: "staff_email_signin_succeeded", target_type: "staff_account", target_id: target.user_id, details: { method: "recovery_email_code" } });
+      if (auditError) throw auditError;
+      return json(200, { ok: true, session: signed.session });
+    }
 
     if (action === "bootstrap-admin") {
       const supplied = String(b.bootstrapSecret || ""), expected = Deno.env.get("MERIDIAN_STAFF_BOOTSTRAP_SECRET") || "";
@@ -336,7 +379,7 @@ Deno.serve(async req => {
       const a = await actor(req, ["safety"]);
       const [profiles, safety, requests, reports, achievements] = await Promise.all([
         admin.from("profiles").select("id,display_name,role,grade"),
-        admin.from("meridian_account_safety").select("user_id,guardian_consent_verified_at,mentor_cleared_for_minors"),
+        admin.from("meridian_account_safety").select("user_id,guardian_name,guardian_contact,guardian_contact_type,guardian_consent_verified_at,mentor_cleared_for_minors"),
         admin.from("tutor_verification_requests").select("id,user_id,status,submitted_at").order("submitted_at", { ascending: false }),
         admin.from("reports").select("id,reporter_id,reported_user_id,category,reason,details,severity,is_auto_flagged,status,created_at,reviewer_note,action_taken").order("created_at", { ascending: false }).limit(100),
         admin.from("mentor_achievements").select("id,user_id,category,title,issuer,achievement_year,public_summary,evidence_path,status,created_at").eq("status", "pending").order("created_at", { ascending: true }).limit(100),
@@ -346,6 +389,12 @@ Deno.serve(async req => {
       for (const r of requests.data || []) if (!latest.has(r.user_id)) latest.set(r.user_id, r);
       const profileById = new Map((profiles.data || []).map((p: any) => [p.id,p]));
       const safetyById = new Map((safety.data || []).map((s: any) => [s.user_id,s]));
+      const guardianConsent = (profiles.data || []).flatMap((p: any) => {
+        const s: any = safetyById.get(p.id), learner = ["learner","student","both"].includes(p.role), mentor = ["mentor","tutor","both"].includes(p.role);
+        if ((!learner && !mentor) || s?.guardian_consent_verified_at) return [];
+        const contactType = ["email","phone"].includes(s?.guardian_contact_type) ? s.guardian_contact_type : "other";
+        return [{ userId:p.id, displayName:p.display_name, grade:p.grade, memberType:learner&&mentor?"Learner and mentor":mentor?"Mentor":"Learner", contactType, hasGuardianDetails:Boolean(s?.guardian_name&&s?.guardian_contact) }];
+      });
       const clearance = (profiles.data || []).filter((p: any) => ["mentor","both","tutor"].includes(p.role)).flatMap((p: any) => {
         const s: any = safetyById.get(p.id), v = latest.get(p.id);
         // Verified status means the reviewer checked both documents. The existing
@@ -362,10 +411,37 @@ Deno.serve(async req => {
         const files=await Promise.all(items.map(async(d:any)=>{const signed=await admin.storage.from("tutor-verification").createSignedUrl(d.storage_path,180);return {type:d.document_type,url:signed.error?null:signed.data.signedUrl};}));
         return {requestId:r.id,mentorId:r.user_id,name:p.display_name||"Learner",grade:p.grade,submittedAt:r.submitted_at,files};
       }));
-      await audit(a,"safety_queues_viewed","safety_queue",undefined,{pendingMentorApplications:applications.length,clearanceQueue:clearance.length});
+      await audit(a,"safety_queues_viewed","safety_queue",undefined,{pendingMentorApplications:applications.length,guardianConsentQueue:guardianConsent.length,clearanceQueue:clearance.length});
       const achievementReviews=await Promise.all((achievements.data||[]).map(async(x:any)=>{const signed=await admin.storage.from("mentor-achievements").createSignedUrl(x.evidence_path,180);const {evidence_path,...safe}=x;return {...safe,evidenceUrl:signed.error?null:signed.data.signedUrl,mentorName:profileById.get(x.user_id)?.display_name||"Mentor"};}));
       const safeReports=(reports.data||[]).map((x:any)=>{const {reporter_id,reported_user_id,...safe}=x;return {...safe,reporterId:reporter_id,reportedUserId:reported_user_id,reporterName:profileById.get(reporter_id)?.display_name||"Meridian member",reportedName:reported_user_id?(profileById.get(reported_user_id)?.display_name||"Meridian member"):"Content report"};});
-      return json(200, { clearance, applications, reports:safeReports, achievements:achievementReviews });
+      return json(200, { clearance, applications, guardianConsent, reports:safeReports, achievements:achievementReviews });
+    }
+
+    if (action === "safety-confirm-guardian-consent") {
+      const a = await actor(req, ["safety"]), userId = String(b.userId || ""), method = String(b.method || ""), note = cleanName(b.note, 500);
+      const methods = new Set(["email_reply","phone_call","in_person","other_documented"]);
+      if (!/^[0-9a-f-]{36}$/i.test(userId) || !methods.has(method) || b.guardianApproved !== true || note.length < 5) return fail("Confirm the guardian’s approval, choose a verification method, and add a short audit reference.");
+      const [profileResult, safetyResult] = await Promise.all([
+        admin.from("profiles").select("id,role").eq("id", userId).maybeSingle(),
+        admin.from("meridian_account_safety").select("user_id,guardian_name,guardian_contact,guardian_contact_type,guardian_consent_verified_at").eq("user_id", userId).maybeSingle(),
+      ]);
+      if (profileResult.error || safetyResult.error) throw profileResult.error || safetyResult.error;
+      const profile = profileResult.data, safety = safetyResult.data;
+      if (!profile || !["learner","student","mentor","both","tutor"].includes(profile.role)) return fail("Guardian confirmation is only available for learner and mentor accounts.", 404);
+      if (userId === a.user.id) return fail("A Safety reviewer cannot record guardian consent for their own account.", 403);
+      if (!safety?.guardian_name || !safety?.guardian_contact) return fail("Guardian name and contact must be on the account before consent can be recorded.", 409);
+      if (safety.guardian_consent_verified_at) return fail("Guardian consent is already recorded. Refresh the Safety queue.", 409);
+      if (method === "email_reply" && safety.guardian_contact_type !== "email") return fail("The account does not have an email guardian contact on file.", 409);
+      if (method === "phone_call" && safety.guardian_contact_type !== "phone") return fail("The account does not have a phone guardian contact on file.", 409);
+      await audit(a, "guardian_consent_staff_confirmation_attempted", "member", userId, { method, verificationReference: note });
+      const { data: updated, error: updateError } = await admin.from("meridian_account_safety")
+        .update({ guardian_consent_verified_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+        .eq("user_id", userId).is("guardian_consent_verified_at", null)
+        .select("user_id,guardian_consent_verified_at").maybeSingle();
+      if (updateError) throw updateError;
+      if (!updated) return fail("Another reviewer already recorded guardian consent. Refresh the Safety queue.", 409);
+      await audit(a, "guardian_consent_staff_confirmed", "member", userId, { method, verificationReference: note, guardianApproved: true, guardianContactType: safety.guardian_contact_type, verifiedAt: updated.guardian_consent_verified_at });
+      return json(200, { ok: true, verifiedAt: updated.guardian_consent_verified_at });
     }
 
     if(action==="review-mentor-application"){
