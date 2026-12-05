@@ -50,8 +50,8 @@
       const username=String(fields.get("username")||"").trim(), email=String(fields.get("email")||"").trim();
       const result=await api("send-staff-email-signin-code",{username,email});
       $("#email-signin-verify [name=username]").value=username; $("#email-signin-verify [name=email]").value=email; $("#email-signin-verify").hidden=false;
-      status.textContent=result.message||"If those details match an active staff account, a one-time code was sent.";
-    } catch(error) { status.textContent=error.message||"Meridian could not send a sign-in code."; }
+      status.textContent=result.message||"If those details match an active staff account, a one-time code was sent."; status.classList.remove("error");
+    } catch(error) { status.textContent=error.message||"Meridian could not send a sign-in code."; status.classList.add("error"); }
     finally { button.disabled=false; }
   });
   $("#email-signin-verify").addEventListener("submit", async event => {
@@ -61,7 +61,7 @@
       const result=await api("complete-staff-email-signin",{username:fields.get("username"),email:fields.get("email"),code:fields.get("code")});
       const {error}=await supabase.auth.setSession({access_token:result.session.access_token,refresh_token:result.session.refresh_token});if(error)throw error;
       const profile=await api("me"); if(profile.setupPending)throw new Error("Finish staff setup before signing in."); showWorkspace(profile);
-    } catch(error) { status.textContent=error.message||"That code could not be used. Request a new one and try again."; }
+    } catch(error) { status.textContent=error.message||"That code could not be used. Request a new one and try again."; status.classList.add("error"); }
     finally { button.disabled=false; }
   });
   $("#verify-form").addEventListener("submit", busy($("#verify-form button"), async () => {

@@ -24,9 +24,9 @@ async function sendSetupEmail(to: string, code: string) {
 
 async function sendStaffSigninCode(to: string, code: string) {
   const key = Deno.env.get("BREVO_API_KEY"), sender = Deno.env.get("MERIDIAN_BREVO_SENDER_EMAIL");
-  if (!key || !sender) throw new Error("Staff email setup is not configured. Ask the Meridian admin to finish setup.");
+  if (!key || !sender) throw new Error("Staff email is not configured. Add BREVO_API_KEY and MERIDIAN_BREVO_SENDER_EMAIL to the Edge Function secrets.");
   const res = await fetch("https://api.brevo.com/v3/smtp/email", { method: "POST", headers: { "api-key": key, "Content-Type": "application/json", accept: "application/json" }, body: JSON.stringify({ sender: { name: "Meridian", email: sender }, to: [{ email: to }], subject: "Your Meridian staff sign-in code", htmlContent: `<div style="font-family:Arial,sans-serif;background:#0b0b0c;color:#f4f1e8;padding:32px"><h1>MERIDIAN</h1><p>Use this one-time code to sign in to Meridian Staff:</p><p style="font-size:32px;font-weight:bold;letter-spacing:8px;color:#ffe84d">${code}</p><p>Enter it only on the Meridian Staff website. This code can be used once and expires based on Meridian’s sign-in settings.</p><p>If you did not request this, ignore this email. Your account remains protected by your existing sign-in methods.</p></div>` }) });
-  if (!res.ok) throw new Error("Meridian could not send the sign-in code. Check the Brevo sender and API key settings.");
+  if (!res.ok) throw new Error(`Brevo rejected the sign-in email (HTTP ${res.status}). Check the API key and make sure the sender address is verified in Brevo.`);
 }
 
 async function actor(req: Request, roles: string[] = [], allowPending = false) {
@@ -102,7 +102,13 @@ Deno.serve(async req => {
       if (linkError) throw linkError;
       const code = String(generated?.properties?.email_otp || "");
       if (!/^\d{6}$/.test(code)) throw new Error("Meridian could not create the one-time sign-in code.");
-      await sendStaffSigninCode(target.recovery_email, code);
+      try {
+        await sendStaffSigninCode(target.recovery_email, code);
+      } catch (deliveryError) {
+        await admin.from("meridian_portal_staff_audit_log").insert({ actor_user_id: null, actor_username: "system", action: "staff_email_signin_code_delivery_failed", target_type: "staff_account", target_id: target.user_id, details: { method: "recovery_email_code" } });
+        const message = deliveryError instanceof Error ? deliveryError.message : "Brevo could not accept the sign-in email. Check the API key and verified sender address.";
+        return fail(message, 503);
+      }
       const { error: sentAuditError } = await admin.from("meridian_portal_staff_audit_log").insert({ actor_user_id: null, actor_username: "system", action: "staff_email_signin_code_sent", target_type: "staff_account", target_id: target.user_id, details: { method: "recovery_email_code" } });
       if (sentAuditError) throw sentAuditError;
       return json(200, generic);
@@ -181,7 +187,8 @@ Deno.serve(async req => {
       const { data: setup, error } = await admin.rpc("meridian_staff_consume_setup", { p_challenge: challengeId, p_code_hash: await sha(code) });
       if (error) throw new Error(error.message);
       const item = setup?.[0]; if (!item) throw new Error("Setup could not be verified.");
-      let userId:string, internalEmail:string, temporaryPassword=`${randomHex(36)}Aa1!`;
+      // Supabase bcrypt password storage accepts at most 72 bytes.
+      let userId:string, internalEmail:string, temporaryPassword=`${randomHex(32)}Aa1!`;
       if(item.mode==="recovery"){
         userId=item.user_id;internalEmail=item.internal_email;
         const {data:keys,error:keyError}=await admin.auth.admin.passkey.listPasskeys({userId});if(keyError)throw keyError;
