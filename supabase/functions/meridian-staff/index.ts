@@ -88,7 +88,7 @@ Deno.serve(async req => {
 
     if (action === "send-staff-email-signin-code") {
       const username = cleanName(b.username, 40).toLowerCase(), email = cleanEmail(b.email);
-      const generic = { ok: true, message: "If those details match an active staff account, a one-time code was sent to its saved recovery email." };
+      const generic = { ok: true, message: "Request received. Meridian sends a code only when the details match an active staff account and the request is within the sending limit. Check your inbox and spam folder; wait at least one minute before trying again." };
       if (!/^[a-z0-9._-]{3,40}$/.test(username) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return json(200, generic);
       const { data: target, error: targetError } = await admin.from("meridian_portal_staff_accounts").select("user_id,username,recovery_email,internal_email,status").eq("username_normalized", username).eq("recovery_email", email).maybeSingle();
       if (targetError) throw targetError;
