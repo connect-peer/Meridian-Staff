@@ -454,11 +454,12 @@ Deno.serve(async req => {
     if(action==="review-mentor-application"){
       const a=await actor(req,["safety"]), requestId=String(b.requestId||""), decision=String(b.decision||""), note=cleanName(b.note,500);
       if(!/^[0-9a-f-]{36}$/i.test(requestId)||!["verified","rejected"].includes(decision))return fail("Choose a valid mentor application decision.");
+      if(decision==="rejected" && note.length<5)return fail("Enter a reason the mentor can see (at least 5 characters).");
       const {data:row,error:readError}=await admin.from("tutor_verification_requests").select("id,user_id,status").eq("id",requestId).maybeSingle();if(readError)throw readError;if(!row||row.status!=="pending")return fail("This mentor application is no longer waiting.",409);
       const {data:docs,error:docError}=await admin.from("tutor_verification_documents").select("id,document_type,storage_path").eq("request_id",requestId);if(docError)throw docError;
       if(!(docs||[]).some((d:any)=>d.document_type==="school_id")||!(docs||[]).some((d:any)=>d.document_type==="fee_receipt"))return fail("Both school documents are required before a decision.",409);
       await audit(a,`mentor_application_${decision}_attempted`,"mentor_verification",requestId,{mentorId:row.user_id,note});
-      const {data:updated,error:updateError}=await admin.from("tutor_verification_requests").update({status:decision,reviewed_at:new Date().toISOString(),staff_reviewed_by:a.user.id}).eq("id",requestId).eq("status","pending").select("id").maybeSingle();if(updateError)throw updateError;if(!updated)return fail("Another reviewer has already handled this application.",409);
+      const {data:updated,error:updateError}=await admin.from("tutor_verification_requests").update({status:decision,reviewed_at:new Date().toISOString(),staff_reviewed_by:a.user.id,review_feedback:decision==="rejected"?note:null}).eq("id",requestId).eq("status","pending").select("id").maybeSingle();if(updateError)throw updateError;if(!updated)return fail("Another reviewer has already handled this application.",409);
       await audit(a,`mentor_application_${decision}`,"mentor_verification",requestId,{mentorId:row.user_id,note});
       const removed=await admin.storage.from("tutor-verification").remove((docs||[]).map((d:any)=>d.storage_path));
       if(!removed.error){const deleted=await admin.from("tutor_verification_documents").delete().eq("request_id",requestId);if(deleted.error)throw deleted.error;}
@@ -579,20 +580,36 @@ Deno.serve(async req => {
         const staffTarget=await admin.from("meridian_portal_staff_accounts").select("user_id").eq("user_id",full.data.reported_user_id).maybeSingle();
         if(staffTarget.error)throw staffTarget.error;if(staffTarget.data)return fail("Staff accounts must be managed in the Admin workspace.",409);
       }
+      if (report.status !== "new") return fail("This report has already been reviewed. Refresh the Safety queue.",409);
       await audit(a,`report_${moderation}_attempted`,"report",id,{note});
-      const {error}=await admin.from("reports").update({status:"reviewed",action_taken:moderation,reviewer_note:note,staff_reviewed_by:a.user.id}).eq("id",id);
-      if(error) throw error;
+      // Apply the restriction first. If that fails, leave the report in the
+      // queue so staff can retry instead of silently closing it.
       if(full.data.reported_user_id && moderation!=="resolve") await applySafetyAccountAction(a,full.data.reported_user_id,moderation,note);
+      const {data:reviewed,error}=await admin.from("reports").update({status:"reviewed",action_taken:moderation,reviewer_note:note,staff_reviewed_by:a.user.id}).eq("id",id).eq("status","new").select("id").maybeSingle();
+      if(error) throw error;
+      if(!reviewed) return fail("The safety action was applied, but this report changed before it could be closed. Refresh the Safety queue.",409);
       await audit(a,`report_${moderation}`,"report",id,{note}); return json(200,{ok:true});
     }
 
     return fail("Choose a supported Meridian staff action.",400);
   } catch (e) {
     const detail = e && typeof e === "object" ? e as { message?: unknown; code?: unknown } : undefined;
+    const errorCode = typeof detail?.code === "string" ? detail.code : "";
+    const errorMessage = typeof detail?.message === "string" ? detail.message : "";
     console.error("meridian-staff request failed", {
-      code: typeof detail?.code === "string" ? detail.code : undefined,
+      code: errorCode || undefined,
+      message: errorMessage.slice(0, 300) || undefined,
       errorType: e instanceof Error ? e.name : "UnknownError",
     });
+    if (errorCode === "42703" || errorCode === "42P01") {
+      return fail("The staff moderation database is missing required columns or tables. Apply the latest Meridian Staff moderation migration, then retry.", 500);
+    }
+    if (errorCode === "42501") {
+      return fail("The staff moderation database permissions are incomplete. Apply the latest Meridian Staff moderation migration, then retry.", 500);
+    }
+    if (e instanceof Error && (e.message === "Sign in to Meridian Staff first." || e.message === "Your sign-in expired. Sign in again." || e.message === "This staff account is not active." || e.message === "Your staff role does not allow this action.")) {
+      return fail(e.message, 401);
+    }
     return fail("Meridian could not complete that request.", 500);
   }
 });
